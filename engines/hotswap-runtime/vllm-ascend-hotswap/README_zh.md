@@ -7,7 +7,7 @@
 ## 1. 公开版基础引擎起点
 
 - **公开上游仓库**：[`vllm-project/vllm-ascend`](https://github.com/vllm-project/vllm-ascend.git)
-- **基线版本起点**：`v0.8.5rc1 / v0.9.0-dev (CANN 8.0–9.2, Ascend 910C & 950DT)`
+- **基线版本起点**：`v0.32.0rc / v0.34.0rc1 (CANN 8.0–9.2, Ascend 910C & 950DT)`
 - **开源协议**：Apache-2.0（仅依赖公开版上游代码 + RedRSI-Serve 热更新补丁与运行时 Hook）
 
 ## 2. 相对公开版 `vllm-project/vllm-ascend` 的具体修改内容

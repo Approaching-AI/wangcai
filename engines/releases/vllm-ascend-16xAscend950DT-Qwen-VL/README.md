@@ -5,14 +5,14 @@
 ## 1. Public Base-Engine Starting Point & Paper Benchmark
 
 - **Target Cluster & Accelerator**: 16× Huawei Ascend 950DT (4 Nodes × 4 NPUs, 96GB HBM, HCCS + Mooncake KV)
-- **Evaluated Model**: `Qwen-VL Multimodal Agent Serving (~40K Avg Context, Full Native Vision Resolution, Zero Token Pruning)`
+- **Evaluated Model**: `Qwen-VL` Multimodal Agent Serving (`~40K` avg context, full native vision resolution, zero token pruning); for public reproduction, we recommend [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) with open-source MXFP quantization ([`Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp`](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp) on Ascend 950DT; see [`Qwen3.8-Flash-Next.md`](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/Qwen3.8-Flash-Next.md))
 - **Public Base Engine**: `vLLM-Ascend` ([`https://github.com/vllm-project/vllm-ascend.git`](https://github.com/vllm-project/vllm-ascend.git))
-- **Starting Commit / Tag**: `3e0c87a22 (public vLLM-Ascend v0.9.0-dev)`
+- **Starting Release / Branch**: [`releases/v0.32.0rc`](https://github.com/vllm-project/vllm-ascend/tree/releases/v0.32.0rc) / [`v0.34.0rc1`](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1) (public `vLLM-Ascend`)
 - **Technical Report Reference**: Figure 1(c), Table 4 (Batch `1.46×`), Figure 13 (`0.50 -> 9.60 QPS`), & Appendix E Table 10 (Complete 23-Milestone Ledger)
 - **Verified Lossless Performance**: Online Production Evolution: **`0.50 -> 9.60 QPS` (`19.2×` lossless total speedup from initial bring-up, `3.0×` vs. `3.20 QPS` Human Expert)** satisfying all 4 strict tail-latency SLOs with `100%` online task accuracy across `>2,000` evaluations; Synthetic Batch Throughput: `1612.1 -> 2353.4 tok/s` (**`1.46×`**, $\overline{\Delta p} = 0.0000$)
 - **Contents**: 100% public upstream starting point + standalone open-source [`engine.patch`](./engine.patch) and [`engine_prefill_tp2.patch`](./engine_prefill_tp2.patch) (zero proprietary weights, zero lossy KV quantization, zero accuracy drift), paired with [`verify_lossless.py`](../../verify_lossless.py) for long-context synthetic throughput and fidelity verification.
 
-> **Disaggregated `12P:4D` Dual-Pool Patches**: `engine.patch` contains the `1×D4` Decode pool patch against upstream `vllm-ascend` (`3e0c87a22`), `engine_prefill_tp2.patch` contains the `6×P2` Prefill pool patch (`PATCH_FILE=./engine_prefill_tp2.patch TARGET_ENGINE_DIR=./engine_prefill bash install_engine.sh`), and `prefix_stable_chat_template.jinja` provides the zero-drift multi-turn chat template (`M09`).
+> **Disaggregated `12P:4D` Dual-Pool Patches**: `engine.patch` contains the `1×D4` Decode pool patch against upstream `vllm-ascend` (`releases/v0.32.0rc` / `v0.34.0rc1`), `engine_prefill_tp2.patch` contains the `6×P2` Prefill pool patch (`PATCH_FILE=./engine_prefill_tp2.patch TARGET_ENGINE_DIR=./engine_prefill bash install_engine.sh`), and `prefix_stable_chat_template.jinja` provides the zero-drift multi-turn chat template (`M09`).
 
 ## 2. Modifications Relative to Public `vLLM-Ascend`
 

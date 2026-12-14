@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-click clean worktree installer for vllm-ascend-16xAscend950DT-Qwen-VL
 # Public Base Engine : vLLM-Ascend (https://github.com/vllm-project/vllm-ascend.git)
-# Starting Point     : 3e0c87a22 (public vLLM-Ascend v0.9.0-dev)
+# Starting Point     : releases/v0.32.0rc / v0.34.0rc1 (public vLLM-Ascend)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,8 +56,11 @@ subprocess.run(['git', 'commit', '-qm', 'baseline: offline snapshot of installed
 fi
 
 cd "${TARGET_ENGINE_DIR}"
-if git cat-file -e "3e0c87a22^{commit}" 2>/dev/null; then
-  git checkout -f "3e0c87a22"
+UPSTREAM_REF="${UPSTREAM_REF:-v0.34.0rc1}"
+if git rev-parse --verify "${UPSTREAM_REF}^{commit}" >/dev/null 2>&1; then
+  git checkout -f "${UPSTREAM_REF}"
+elif git rev-parse --verify "origin/releases/v0.32.0rc^{commit}" >/dev/null 2>&1; then
+  git checkout -f "origin/releases/v0.32.0rc"
 fi
 
 echo "[2/3] Applying verified lossless RedRSI-Serve patch (${PATCH_FILE}) ..."

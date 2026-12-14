@@ -5,9 +5,9 @@
 ## 1. 公开版基础引擎起点与技术报告结果
 
 - **目标硬件集群**：16× Huawei Ascend 950DT (4 Nodes × 4 NPUs, 96GB HBM, HCCS + Mooncake KV)
-- **评测模型**：`Qwen-VL 多模态 Agent 服务（平均 ~40K 输入上下文，原生满分辨率视觉特征零剪枝）`
+- **评测模型**：`Qwen-VL` 多模态 Agent 服务（平均 `~40K` 输入上下文，原生满分辨率视觉特征零剪枝）；公开复现推荐使用 [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) 权重配合开源 MXFP 量化版本（Ascend 950DT 可直接获取 [`Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp`](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp)，获取与部署方式参考 [`Qwen3.8-Flash-Next.md`](https://github.com/vllm-project/vllm-ascend/blob/v0.34.0rc1/docs/source/tutorials/models/Qwen3.8-Flash-Next.md)）
 - **公开版基础引擎**：`vLLM-Ascend`（[`https://github.com/vllm-project/vllm-ascend.git`](https://github.com/vllm-project/vllm-ascend.git)）
-- **引擎版本/Commit 起点**：`3e0c87a22 (public vLLM-Ascend v0.9.0-dev)`
+- **引擎版本/分支起点**：[`releases/v0.32.0rc`](https://github.com/vllm-project/vllm-ascend/tree/releases/v0.32.0rc) / [`v0.34.0rc1`](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)（公开版 `vLLM-Ascend`）
 - **对应技术报告章节**：Figure 1(c), Table 4（高并发 Batch `1.46×`）, Figure 13 (`0.50 -> 9.60 QPS`), & Appendix E Table 10 (Complete 23-Milestone Ledger)
 - **实测无损加速指标**：线上服务长程进化 **`0.50 -> 9.60 QPS`（从零起步 `19.2×` 端到端无损总加速，达到人类专家基线 `3.20 QPS` 的 `3.0×`）**，同时满足全部 4 项严苛尾延迟 SLO 并在 `>2,000` 题线上评测中保持 `100%` 精度无损通过；合成高并发 Batch 吞吐 `1612.1 -> 2353.4 tok/s`（**`1.46×`**，$\overline{\Delta p} = 0.0000$）
 - **开源内容**：公开版上游引擎起点引用 + RedRSI-Serve 纯净无损补丁 [`engine.patch`](./engine.patch) 与 [`engine_prefill_tp2.patch`](./engine_prefill_tp2.patch)（零私有权重、零有损 KV 降精、零输出截断），配套 [`verify_lossless.py`](../../verify_lossless.py) 长上下文合成负载无损校验脚本。

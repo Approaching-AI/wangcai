@@ -7,7 +7,7 @@ This package provides the open-source **RSI-Adapted Serving Engine** described i
 ## 1. Public Base-Engine Starting Point
 
 - **Public Upstream Repository**: [`vllm-project/vllm-ascend`](https://github.com/vllm-project/vllm-ascend.git)
-- **Upstream Baseline Reference**: `v0.8.5rc1 / v0.9.0-dev (CANN 8.0–9.2, Ascend 910C & 950DT)`
+- **Upstream Baseline Reference**: `v0.32.0rc / v0.34.0rc1 (CANN 8.0–9.2, Ascend 910C & 950DT)`
 - **License**: Apache-2.0 (100% public upstream code + RedRSI-Serve open-source hot-swap patch & hooks)
 
 ## 2. Modifications Relative to Public `vllm-project/vllm-ascend`

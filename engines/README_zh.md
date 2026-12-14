@@ -24,7 +24,7 @@
 
 | 场景优化引擎包 | 公开版基础引擎与起点 Commit | 硬件集群与模型 | 实测无损加速效果 | 文档 |
 | :--- | :--- | :--- | :--- | :---: |
-| [`vllm-ascend-16xAscend950DT-Qwen-VL`](./releases/vllm-ascend-16xAscend950DT-Qwen-VL/) | `vLLM-Ascend` (`3e0c87a22`) | 16× Ascend 950DT · `Qwen-VL` | 在线 **`0.50 -> 9.60 QPS`（`19.2×` / 专家 `3.0×`）** & Batch **`1.46×`** | [EN](./releases/vllm-ascend-16xAscend950DT-Qwen-VL/README.md) · [中文](./releases/vllm-ascend-16xAscend950DT-Qwen-VL/README_zh.md) |
+| [`vllm-ascend-16xAscend950DT-Qwen-VL`](./releases/vllm-ascend-16xAscend950DT-Qwen-VL/) | `vLLM-Ascend` (`v0.32.0rc` / `v0.34.0rc1`) | 16× Ascend 950DT · `Qwen-VL` | 在线 **`0.50 -> 9.60 QPS`（`19.2×` / 专家 `3.0×`）** & Batch **`1.46×`** | [EN](./releases/vllm-ascend-16xAscend950DT-Qwen-VL/README.md) · [中文](./releases/vllm-ascend-16xAscend950DT-Qwen-VL/README_zh.md) |
 | [`sglang-8xH800-Qwen-27B`](./releases/sglang-8xH800-Qwen-27B/) | `SGLang` (`baa9befa3815`) | 8× NVIDIA H800 · `Qwen-27B` | 在线 **`4.73×`**（`1069.6 -> 5059.3 tok/s`） | [EN](./releases/sglang-8xH800-Qwen-27B/README.md) · [中文](./releases/sglang-8xH800-Qwen-27B/README_zh.md) |
 | [`vllm-ascend-16xAscend910C-DS-V4.1`](./releases/vllm-ascend-16xAscend910C-DS-V4.1/) | `vLLM-Ascend` (`v0.8.5rc1`) | 16× Ascend 910C · `DS-V4.1` | 受控在线 **`2.69×`**（24h 长程 `3.01×`）/ 高并发 Batch **`4.46×`** | [EN](./releases/vllm-ascend-16xAscend910C-DS-V4.1/README.md) · [中文](./releases/vllm-ascend-16xAscend910C-DS-V4.1/README_zh.md) |
 | [`sglang-8xGPU-HM-DS-V4.1`](./releases/sglang-8xGPU-HM-DS-V4.1/) | `SGLang` (`baa9befa3815`) | 8× GPU-HM · `DS-V4.1` | 高并发 Batch **`4.10×`** / 长程演化 **`2.43×`** (`476`轮) | [EN](./releases/sglang-8xGPU-HM-DS-V4.1/README.md) · [中文](./releases/sglang-8xGPU-HM-DS-V4.1/README_zh.md) |
