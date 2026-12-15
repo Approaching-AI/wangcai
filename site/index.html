@@ -208,59 +208,28 @@
         <h2 class="section-title i18n-en">Autonomous Optimization Observatory &amp; Live Trajectory Stream</h2>
         <h2 class="section-title i18n-zh">自主多智能体进化观测台与实时轨迹直播</h2>
         <p class="section-desc i18n-en">
-          Inspect commit-by-commit lossless trajectories synthesized by RedRSI-Serve across heterogeneous GPU and NPU clusters, replay milestone evolution step-by-step, or stream active pod runs live via <code>site/data/live_runs.json</code>.
+          Inspect commit-by-commit lossless trajectories synthesized by RedRSI-Serve across all 8 heterogeneous GPU and NPU scenarios, replay milestone evolution step-by-step, and follow official live optimization broadcasts from the RedRSI Team.
         </p>
         <p class="section-desc i18n-zh">
-          逐笔检视 RedRSI-Serve 在异构 GPU 与昇腾 NPU 集群上自主合成并验收通过的无损优化轨迹，支持一键动态回放里程碑演化过程；后续新增的真机优化结果或正在运行的在线优化任务可通过 <code>site/publish_run.py</code> 实时挂载直播。
+          逐笔检视 RedRSI-Serve 在全部 8 大异构 GPU 与昇腾 NPU 场景上自主合成并验收通过的无损优化轨迹，支持一键动态回放里程碑演化过程，并实时同步官方团队发起的在线优化直播流。
         </p>
       </div>
 
       <div class="live-shell">
         <aside class="run-selector-panel">
           <div class="panel-subtitle">
-            <span class="i18n-en">Optimization Streams</span>
-            <span class="i18n-zh">进化任务列表</span>
+            <span class="i18n-en">Optimization Streams (8)</span>
+            <span class="i18n-zh">进化任务列表 (8)</span>
             <span id="feed-updated-label" style="font-family:var(--font-mono);font-weight:600;">2026-12-15</span>
           </div>
           <div id="run-selector-list"></div>
+          <div id="run-selector-summary" class="run-selector-footer"></div>
         </aside>
 
         <div id="observatory-main" class="observatory-main">
           <!-- Dynamically rendered by app.js -->
         </div>
       </div>
-
-      <details class="broadcast-details">
-        <summary>
-          <span class="i18n-en">📡 How to Broadcast a Live Pod Optimization Session or Publish New Results to This Page</span>
-          <span class="i18n-zh">📡 如何将正在运行的在线优化任务或最新实验结果实时挂载到本页面直播？</span>
-        </summary>
-        <div style="margin-top:10px;font-size:0.87rem;color:var(--text-secondary);">
-          <p class="i18n-en" style="margin:0 0 8px;">
-            Whenever you launch a new RedRSI-Serve run on any GPU/NPU cluster, run the zero-dependency publisher <code>site/publish_run.py</code> against <code>./runs/latest</code>. When <code>status</code> is <code>LIVE</code>, this webpage automatically polls <code>data/live_runs.json</code> (or any remote URL passed via <code>?feed=https://...</code>) every 15 seconds and updates the monotonic curve live:
-          </p>
-          <p class="i18n-zh" style="margin:0 0 8px;">
-            当你在任意 GPU / NPU 节点上启动新的 RedRSI-Serve 优化任务后，只需使用仓库自带的零依赖发布脚本 <code>site/publish_run.py</code> 读取 <code>./runs/latest/shared_board.json</code>。处于运行中的任务会自动标记为 <code>LIVE</code> 绿灯状态，网页端每 15 秒自动轮询刷新最新单调曲线（也支持通过 <code>?feed=https://...</code> 挂载任意远程实时 JSON 流）：
-          </p>
-          <div class="code-window">
-            <div class="code-header">
-              <span class="code-title"><span class="win-dots"><i></i><i></i><i></i></span> Live Stream Publisher (Zero Pip Dependencies)</span>
-              <button type="button" class="copy-btn">Copy</button>
-            </div>
-            <pre><code># 1) Publish a completed or active run snapshot once into site/data/live_runs.json:
-python3 site/publish_run.py \
-  --run-dir ./runs/latest \
-  --run-id h800-qwen3-live \
-  --title "8× NVIDIA H800 · Qwen-Next Live Optimization"
-
-# 2) Or continuously stream every 15s (add --git-push to auto-sync to GitHub Pages):
-python3 site/publish_run.py \
-  --run-dir ./runs/latest \
-  --run-id h800-qwen3-live \
-  --watch 15 --git-push</code></pre>
-          </div>
-        </div>
-      </details>
     </div>
   </section>
 

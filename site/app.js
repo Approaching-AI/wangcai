@@ -176,6 +176,15 @@
       state.activeRunId = runs[0].id;
     }
 
+    const summaryEl = document.getElementById("run-selector-summary");
+    if (summaryEl) {
+      const totalTrials = runs.reduce((acc, r) => acc + (Number(r.total_rounds) || 0), 0);
+      const totalAcc = runs.reduce((acc, r) => acc + (Number(r.accepted_count) || 0), 0);
+      summaryEl.innerHTML = zh
+        ? `<span>共 <strong>${runs.length}</strong> 条真机轨迹</span><span><strong>${totalTrials}</strong> 轮 / <strong>${totalAcc}</strong> 项无损提交</span>`
+        : `<span><strong>${runs.length}</strong> cluster streams</span><span><strong>${totalTrials}</strong> trials · <strong>${totalAcc}</strong> commits</span>`;
+    }
+
     listEl.innerHTML = runs
       .map((r) => {
         const isActive = r.id === state.activeRunId;
@@ -354,14 +363,17 @@
     const activeIdx = Math.max(0, Math.min(state.selectedMilestoneIdx, ms.length - 1));
     const cur = ms[activeIdx] || ms[0];
     const title = zh ? (run.title_zh || run.title_en) : run.title_en;
-    const isPlaying = Boolean(state.replayTimer);
+    const expertSub = zh ? (run.expert_ratio_zh || run.expert_ratio || "") : (run.expert_ratio || "");
+    const fidelityLabel = zh ? (run.fidelity_zh || run.fidelity || "") : (run.fidelity || "");
 
+    const isPlaying = Boolean(state.replayTimer);
     const agentTags = (run.active_agents || [])
       .map((a) => `<span class="meta-chip">🤖 ${escapeHtml(a)}</span>`)
       .join("");
 
-    const releaseLink = run.release_pkg
-      ? `<a class="btn btn-outline" style="padding:6px 12px;font-size:0.8rem;" href="https://github.com/redai-studio/RedRSI-Serve/tree/main/engines/releases/${encodeURIComponent(run.release_pkg)}" target="_blank" rel="noopener">📦 ${zh ? "获取该场景引擎 Patch" : "Get Engine Patch"}</a>`
+    const safePkg = /^[A-Za-z0-9._-]+$/.test(String(run.release_pkg || "")) ? String(run.release_pkg) : "";
+    const releaseLink = safePkg
+      ? `<a class="btn btn-outline" style="padding:6px 12px;font-size:0.8rem;" href="https://github.com/redai-studio/RedRSI-Serve/tree/main/engines/releases/${encodeURIComponent(safePkg)}" target="_blank" rel="noopener">📦 ${zh ? "获取该场景引擎 Patch" : "Get Engine Patch"}</a>`
       : "";
 
     const ledgerRows = ms
@@ -401,7 +413,7 @@
         </div>
         <div class="obs-kpi">
           <div class="obs-kpi-label">${zh ? "总无损加速比" : "Lossless Speedup"}</div>
-          <div class="obs-kpi-val highlight">${escapeHtml(run.speedup)} <span style="font-size:0.73rem;color:var(--text-muted);font-weight:600;">${escapeHtml(run.expert_ratio || "")}</span></div>
+          <div class="obs-kpi-val highlight">${escapeHtml(run.speedup)} <span style="font-size:0.73rem;color:var(--text-muted);font-weight:600;">${escapeHtml(expertSub)}</span></div>
         </div>
         <div class="obs-kpi">
           <div class="obs-kpi-label">${zh ? "探索轮次 / 采纳提交" : "Trials / Accepted"}</div>
@@ -409,7 +421,7 @@
         </div>
         <div class="obs-kpi">
           <div class="obs-kpi-label">${zh ? "端到端无损验收" : "Fidelity Gate"}</div>
-          <div class="obs-kpi-val emerald">✓ ${escapeHtml(run.fidelity)}</div>
+          <div class="obs-kpi-val emerald">✓ ${escapeHtml(fidelityLabel)}</div>
         </div>
       </div>
 
@@ -488,10 +500,11 @@
   }
 
   async function loadFeedAndSchedulePoll() {
-    const params = new URLSearchParams(window.location.search);
-    const feedUrl = params.get("feed") || "./data/live_runs.json";
+    // Security: strictly load same-origin ./data/live_runs.json committed by repository maintainers only.
+    // Arbitrary external ?feed= URLs are intentionally forbidden to prevent feed spoofing / injection attacks.
+    const feedUrl = "./data/live_runs.json";
     try {
-      const resp = await fetch(feedUrl, { cache: "no-store" });
+      const resp = await fetch(feedUrl, { cache: "no-store", credentials: "same-origin" });
       if (resp.ok) {
         const data = await resp.json();
         if (data && Array.isArray(data.runs) && data.runs.length) {
@@ -509,9 +522,9 @@
     }
 
     if (state.pollTimer) clearTimeout(state.pollTimer);
-    const hasLive = ((state.feed && state.feed.runs) || []).some((r) => String(r.status).toUpperCase() === "LIVE") || Boolean(params.get("feed"));
+    const hasLive = ((state.feed && state.feed.runs) || []).some((r) => String(r.status).toUpperCase() === "LIVE");
     if (hasLive) {
-      const sec = Math.max(5, Number(state.feed.poll_interval_seconds) || 15);
+      const sec = Math.max(10, Number(state.feed.poll_interval_seconds) || 15);
       state.pollTimer = setTimeout(loadFeedAndSchedulePoll, sec * 1000);
     }
   }

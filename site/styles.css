@@ -573,8 +573,27 @@ p code, li code, td code {
   background: var(--bg-card);
   border: 1px solid var(--border-light);
   border-radius: var(--radius-md);
-  padding: 14px;
+  padding: 13px;
   box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+}
+
+#run-selector-list {
+  max-height: 760px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.run-selector-footer {
+  margin-top: 6px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border-light);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }
 
 .panel-subtitle {
@@ -595,8 +614,8 @@ p code, li code, td code {
   background: var(--bg-card-subtle);
   border: 1px solid var(--border-light);
   border-radius: 10px;
-  padding: 11px 12px;
-  margin-bottom: 8px;
+  padding: 9px 11px;
+  margin-bottom: 7px;
   cursor: pointer;
   color: var(--text-main);
   transition: all 0.15s ease;
