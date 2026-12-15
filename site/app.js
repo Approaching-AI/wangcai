@@ -624,10 +624,18 @@ EOF
         const tag = btn.getAttribute("data-engine-filter");
         filterBar.querySelectorAll("[data-engine-filter]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
+        const visibleCards = [];
         document.querySelectorAll("[data-engine-tags]").forEach((card) => {
+          card.style.gridColumn = "";
           const tags = (card.getAttribute("data-engine-tags") || "").split(/\s+/);
-          card.style.display = tag === "all" || tags.includes(tag) ? "" : "none";
+          const show = tag === "all" || tags.includes(tag);
+          card.style.display = show ? "" : "none";
+          if (show) visibleCards.push(card);
         });
+        // Prevent any half-row empty slot when filtered card count is odd (e.g., 5 SGLang or 1 vLLM)
+        if (visibleCards.length % 2 === 1) {
+          visibleCards[visibleCards.length - 1].style.gridColumn = "1 / -1";
+        }
       });
     });
   }

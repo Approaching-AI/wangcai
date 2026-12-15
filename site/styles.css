@@ -992,12 +992,58 @@ html[data-theme="dark"] .tier-pill.t2 { color: #60a5fa; }
   margin: 0;
 }
 
-/* Two-Column Split inside Architecture / Tutorial */
+/* Two-Column Split inside Architecture / Tutorial — Strictly Equal-Height Columns */
 .split-2 {
   display: grid;
-  grid-template-columns: 1.08fr 0.92fr;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
   gap: 20px;
-  align-items: start;
+  align-items: stretch;
+}
+
+.split-2.equal-cols {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.split-2 > * {
+  min-width: 0;
+}
+
+.col-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  height: 100%;
+  min-width: 0;
+}
+
+.flex-fill {
+  flex: 1 1 auto;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  min-width: 0;
+}
+
+.card-footer-note {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-light);
+  font-size: 0.79rem;
+  color: var(--text-muted);
+}
+
+.figure-frame.equal-fig {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.figure-frame.equal-fig .fig-img-box {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .card-box {
@@ -1006,6 +1052,30 @@ html[data-theme="dark"] .tier-pill.t2 { color: #60a5fa; }
   border-radius: var(--radius-md);
   padding: 20px;
   box-shadow: var(--shadow-sm);
+}
+
+.takeaway-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.takeaway-item {
+  background: var(--bg-card-subtle);
+  border: 1px solid var(--border-light);
+  border-left: 3px solid var(--brand-red-bright);
+  border-radius: 9px;
+  padding: 10px 13px;
+  font-size: 0.83rem;
+  color: var(--text-secondary);
+  line-height: 1.48;
+}
+
+.takeaway-item strong {
+  color: var(--text-main);
 }
 
 /* Code & Terminal Blocks */
