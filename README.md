@@ -4,6 +4,7 @@
 
 **A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving**
 
+[![Project Page](https://img.shields.io/badge/Project_Page-Live_Observatory-fe2345.svg)](https://redai-studio.github.io/RedRSI-Serve/)
 [![arXiv](https://img.shields.io/badge/arXiv-2612.18163-b31b1b.svg)](https://arxiv.org/abs/2612.18163)
 [![Technical Report PDF](https://img.shields.io/badge/Technical_Report-PDF-a61c2b.svg)](./docs/RedRSI-Serve_Technical_Report.pdf)
 [![Open-Source Engines](https://img.shields.io/badge/Engines-HotSwap_%2B_8_Scenario_Releases-1e3a8a.svg)](./engines/README.md)
@@ -11,7 +12,7 @@
 [![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](./pyproject.toml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-[**English**](./README.md) · [**中文文档**](./README_zh.md) · [**📝 arXiv (2612.18163)**](https://arxiv.org/abs/2612.18163) · [**📄 Technical Report (PDF)**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**Report Guide (`docs/technical_report/`)**](./docs/technical_report/README.md) · [**🤖 AI One-Click Guide (`AGENTS.md`)**](./AGENTS.md) · [**Code Architecture (`docs/ARCHITECTURE.md`)**](./docs/ARCHITECTURE.md) · [**Open-Source Engines (`engines/`)**](./engines/README.md)
+[**English**](./README.md) · [**中文文档**](./README_zh.md) · [**🌐 Project Page & Live Stream**](https://redai-studio.github.io/RedRSI-Serve/) · [**📝 arXiv (2612.18163)**](https://arxiv.org/abs/2612.18163) · [**📄 Technical Report (PDF)**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**Report Guide (`docs/technical_report/`)**](./docs/technical_report/README.md) · [**🤖 AI One-Click Guide (`AGENTS.md`)**](./AGENTS.md) · [**Open-Source Engines (`engines/`)**](./engines/README.md)
 
 <img src="./assets/figures/fig_teaser_overview.png" width="100%" alt="RedRSI-Serve Overview: Optimization Velocity, Controlled 3-Arm Speedups, and Long-Horizon Ceilings" />
 

@@ -5,6 +5,7 @@
 **A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving**<br>
 <sub>面向生产级大模型推理服务的可信、高效率、自进化多智能体 RSI 系统</sub>
 
+[![项目主页](https://img.shields.io/badge/项目主页-进化直播台_%2B_教程-fe2345.svg)](https://redai-studio.github.io/RedRSI-Serve/?lang=zh)
 [![arXiv](https://img.shields.io/badge/arXiv-2612.18163-b31b1b.svg)](https://arxiv.org/abs/2612.18163)
 [![技术报告 PDF](https://img.shields.io/badge/技术报告-PDF-a61c2b.svg)](./docs/RedRSI-Serve_Technical_Report.pdf)
 [![开源引擎](https://img.shields.io/badge/开源引擎-热更新基础引擎_%2B_8大场景优化包-1e3a8a.svg)](./engines/README_zh.md)
@@ -12,7 +13,7 @@
 [![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](./pyproject.toml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-[**English**](./README.md) · [**中文文档**](./README_zh.md) · [**📝 arXiv (2612.18163)**](https://arxiv.org/abs/2612.18163) · [**📄 技术报告全文 (PDF)**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**报告导读 (`docs/technical_report/`)**](./docs/technical_report/README_zh.md) · [**🤖 AI 一键复现接口 (`AGENTS.md`)**](./AGENTS.md) · [**代码架构 (`docs/ARCHITECTURE.md`)**](./docs/ARCHITECTURE.md) · [**开源引擎 (`engines/`)**](./engines/README_zh.md)
+[**English**](./README.md) · [**中文文档**](./README_zh.md) · [**🌐 项目主页与进化直播台**](https://redai-studio.github.io/RedRSI-Serve/?lang=zh) · [**📝 arXiv (2612.18163)**](https://arxiv.org/abs/2612.18163) · [**📄 技术报告全文 (PDF)**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**报告导读 (`docs/technical_report/`)**](./docs/technical_report/README_zh.md) · [**🤖 AI 一键复现接口 (`AGENTS.md`)**](./AGENTS.md) · [**开源引擎 (`engines/`)**](./engines/README_zh.md)
 
 <img src="./assets/figures/fig_teaser_overview.png" width="100%" alt="RedRSI-Serve 总体加速速率、受控三臂对比加速比与长程优化上限" />
 
