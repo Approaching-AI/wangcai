@@ -20,10 +20,10 @@
 
 ---
 
-## 🔥 最新动态（What's New）
+## 🔥 最新动态
 
-- **`[2026-12-11]`** 📄 **技术报告正式发布于 arXiv！** 论文 [***RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving***](https://arxiv.org/abs/2612.18163) 已正式上线 arXiv（[**arXiv:2612.18163**](https://arxiv.org/abs/2612.18163) · [**arXiv PDF**](https://arxiv.org/pdf/2612.18163) · [**仓库内 PDF**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**章节代码映射导读**](./docs/technical_report/README_zh.md)）。
-- **`[2026-12-11]`** 🚀 **RedRSI-Serve `v1.0` 及 8 大场景无损优化引擎包全面开源！** 同步开源零第三方依赖多智能体 RSI 控制面（`redrsi_serve/`）、双语终端看板与网页观测台、AI Agent 一键启动协议（[`AGENTS.md`](./AGENTS.md)）、三层热更新基础引擎（`SGLang`、`vLLM`、`vLLM-Ascend`）以及 8 套可一键复现的场景无损引擎补丁包（[`engines/`](./engines/README_zh.md)）。
+- **`[2026-12-11]`** 📄 **技术报告正式上线 arXiv**：[*RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving*](https://arxiv.org/abs/2612.18163)。
+- **`[2026-12-11]`** 🚀 **RedRSI-Serve `v1.0` 正式开源**：发布多智能体 RSI 控制面、三层热更新基础引擎（`SGLang` / `vLLM` / `vLLM-Ascend`）及 [8 大场景无损优化引擎包](./engines/README_zh.md)。
 
 ---
 

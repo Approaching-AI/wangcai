@@ -21,8 +21,8 @@
 
 ## 🔥 What's New
 
-- **`[2026-12-11]`** 📄 **Technical Report Released on arXiv!** Our technical report, [***RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving***](https://arxiv.org/abs/2612.18163), is now publicly available on arXiv ([**arXiv:2612.18163**](https://arxiv.org/abs/2612.18163) · [**arXiv PDF**](https://arxiv.org/pdf/2612.18163) · [**Repo PDF**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**Section-to-Code Guide**](./docs/technical_report/README.md)).
-- **`[2026-12-11]`** 🚀 **RedRSI-Serve `v1.0` & 8 Lossless Scenario Engine Packages Open-Sourced!** Released the zero-dependency multi-agent RSI control plane (`redrsi_serve/`), bilingual Terminal TUI & Web Observatory, AI-agent one-click startup protocol ([`AGENTS.md`](./AGENTS.md)), RSI-adapted three-tier hot-swap base engines (`SGLang`, `vLLM`, `vLLM-Ascend`), and 8 reproducible lossless scenario optimization bundles ([`engines/`](./engines/README.md)).
+- **`[2026-12-11]`** 📄 **Technical Report Released on arXiv:** [*RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving*](https://arxiv.org/abs/2612.18163).
+- **`[2026-12-11]`** 🚀 **RedRSI-Serve `v1.0` Open-Sourced:** Released the multi-agent RSI control plane, three-tier hot-swap runtimes (`SGLang`, `vLLM`, `vLLM-Ascend`), and [8 lossless scenario engine packages](./engines/README.md).
 
 ---
 
