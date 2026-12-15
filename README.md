@@ -1,20 +1,28 @@
 <div align="center">
 
-# RedRSI-Serve
+# <a href="https://github.com/redai-studio/RedRSI-Serve"><img src="./assets/rednote_icon.png" alt="RedNote" width="36" height="36" align="absmiddle" /></a> RedRSI-Serve
 
-**Co-Designing Self-Evolving Multi-Agent Workflows and Fast Hot-Swap Runtimes for Autonomous Inference Serving Optimization**
+**A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving**
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](./pyproject.toml)
-[![Zero Mandatory Pip Deps](https://img.shields.io/badge/Core_Dependencies-Zero_External_Packages-0f766e.svg)](./pyproject.toml)
-[![Open-Source Engines](https://img.shields.io/badge/Engines-HotSwap_%2B_8_Scenario_Releases-1e3a8a.svg)](./engines/README.md)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.18163-b31b1b.svg)](https://arxiv.org/abs/2612.18163)
 [![Technical Report PDF](https://img.shields.io/badge/Technical_Report-PDF-a61c2b.svg)](./docs/RedRSI-Serve_Technical_Report.pdf)
+[![Open-Source Engines](https://img.shields.io/badge/Engines-HotSwap_%2B_8_Scenario_Releases-1e3a8a.svg)](./engines/README.md)
+[![Zero Mandatory Pip Deps](https://img.shields.io/badge/Core_Dependencies-Zero_External_Packages-0f766e.svg)](./pyproject.toml)
+[![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](./pyproject.toml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-[**English**](./README.md) · [**中文文档**](./README_zh.md) · [**📄 Technical Report (PDF)**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**Report Guide (`docs/technical_report/`)**](./docs/technical_report/README.md) · [**🤖 AI One-Click Guide (`AGENTS.md`)**](./AGENTS.md) · [**Code Architecture (`docs/ARCHITECTURE.md`)**](./docs/ARCHITECTURE.md) · [**Open-Source Engines (`engines/`)**](./engines/README.md)
+[**English**](./README.md) · [**中文文档**](./README_zh.md) · [**📝 arXiv (2612.18163)**](https://arxiv.org/abs/2612.18163) · [**📄 Technical Report (PDF)**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**Report Guide (`docs/technical_report/`)**](./docs/technical_report/README.md) · [**🤖 AI One-Click Guide (`AGENTS.md`)**](./AGENTS.md) · [**Code Architecture (`docs/ARCHITECTURE.md`)**](./docs/ARCHITECTURE.md) · [**Open-Source Engines (`engines/`)**](./engines/README.md)
 
 <img src="./assets/figures/fig_teaser_overview.png" width="100%" alt="RedRSI-Serve Overview: Optimization Velocity, Controlled 3-Arm Speedups, and Long-Horizon Ceilings" />
 
 </div>
+
+---
+
+## 🔥 What's New
+
+- **`[2026-12-11]`** 📄 **Technical Report Released on arXiv!** Our technical report, [***RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving***](https://arxiv.org/abs/2612.18163), is now publicly available on arXiv ([**arXiv:2612.18163**](https://arxiv.org/abs/2612.18163) · [**arXiv PDF**](https://arxiv.org/pdf/2612.18163) · [**Repo PDF**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**Section-to-Code Guide**](./docs/technical_report/README.md)).
+- **`[2026-12-11]`** 🚀 **RedRSI-Serve `v1.0` & 8 Lossless Scenario Engine Packages Open-Sourced!** Released the zero-dependency multi-agent RSI control plane (`redrsi_serve/`), bilingual Terminal TUI & Web Observatory, AI-agent one-click startup protocol ([`AGENTS.md`](./AGENTS.md)), RSI-adapted three-tier hot-swap base engines (`SGLang`, `vLLM`, `vLLM-Ascend`), and 8 reproducible lossless scenario optimization bundles ([`engines/`](./engines/README.md)).
 
 ---
 
@@ -330,16 +338,19 @@ PYTHONPATH=. python3 -m unittest discover -s tests -v
 
 ## Technical Report & Citation
 
-- **Full Technical Report (PDF)**: [**`docs/RedRSI-Serve_Technical_Report.pdf`**](./docs/RedRSI-Serve_Technical_Report.pdf)
+- **arXiv Release (`2026-12-11`)**: [**arXiv:2612.18163**](https://arxiv.org/abs/2612.18163) · [**arXiv PDF**](https://arxiv.org/pdf/2612.18163)
+- **Full Technical Report (Repo PDF)**: [**`docs/RedRSI-Serve_Technical_Report.pdf`**](./docs/RedRSI-Serve_Technical_Report.pdf)
 - **Abstract & Section-to-Codebase Mapping**: [**`docs/technical_report/`**](./docs/technical_report/README.md)
 
 ```bibtex
-@techreport{redrsi_serve2026,
-  title       = {RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving},
-  author      = {{RedRSI Team} and Juntong Wu and Junyi Chen and Yifei Liu and Rongqian Wang and Xuwei Li and Hao Zeng and Junbin Pan and Siqi Fan and Minghao Li and Liujie Zhang and Xianwei Zhao and Weihang Chen},
-  year        = {2026},
-  url         = {https://github.com/redai-studio/RedRSI-Serve},
-  note        = {Technical Report}
+@misc{redrsi_serve2026,
+  title         = {RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving},
+  author        = {Juntong Wu and Junyi Chen and Yifei Liu and Rongqian Wang and Xuwei Li and Hao Zeng and Junbin Pan and Siqi Fan and Minghao Li and Liujie Zhang and Xianwei Zhao and Weihang Chen},
+  year          = {2026},
+  eprint        = {2612.18163},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  url           = {https://arxiv.org/abs/2612.18163}
 }
 ```
 

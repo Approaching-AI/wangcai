@@ -6,7 +6,8 @@
 
 - **标题**：*RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving*
 - **作者**：RedRSI Team, RAI Studio（Juntong Wu, Junyi Chen, Yifei Liu, Rongqian Wang, Xuwei Li, Hao Zeng, Junbin Pan, Siqi Fan, Minghao Li, Liujie Zhang, Xianwei Zhao, Weihang Chen）
-- **完整版技术报告 PDF**：[**`docs/RedRSI-Serve_Technical_Report.pdf`**](../RedRSI-Serve_Technical_Report.pdf)
+- **arXiv 发布（`2026-12-11`）**：[**arXiv:2612.18163**](https://arxiv.org/abs/2612.18163) · [**arXiv PDF**](https://arxiv.org/pdf/2612.18163)
+- **完整版技术报告 PDF（仓库内）**：[**`docs/RedRSI-Serve_Technical_Report.pdf`**](../RedRSI-Serve_Technical_Report.pdf)
 
 ---
 
@@ -47,11 +48,13 @@
 ## 引用格式（Citation）
 
 ```bibtex
-@techreport{redrsi_serve2026,
-  title       = {RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving},
-  author      = {{RedRSI Team} and Juntong Wu and Junyi Chen and Yifei Liu and Rongqian Wang and Xuwei Li and Hao Zeng and Junbin Pan and Siqi Fan and Minghao Li and Liujie Zhang and Xianwei Zhao and Weihang Chen},
-  year        = {2026},
-  url         = {https://github.com/redai-studio/RedRSI-Serve},
-  note        = {Technical Report}
+@misc{redrsi_serve2026,
+  title         = {RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving},
+  author        = {Juntong Wu and Junyi Chen and Yifei Liu and Rongqian Wang and Xuwei Li and Hao Zeng and Junbin Pan and Siqi Fan and Minghao Li and Liujie Zhang and Xianwei Zhao and Weihang Chen},
+  year          = {2026},
+  eprint        = {2612.18163},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  url           = {https://arxiv.org/abs/2612.18163}
 }
 ```

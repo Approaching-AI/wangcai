@@ -1,20 +1,29 @@
 <div align="center">
 
-# RedRSI-Serve
+# <a href="https://github.com/redai-studio/RedRSI-Serve"><img src="./assets/rednote_icon.png" alt="RedNote" width="36" height="36" align="absmiddle" /></a> RedRSI-Serve
 
-**面向自主推理服务优化的内外双环自进化多 Agent 工作流与热更新运行时协同系统**
+**A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving**<br>
+<sub>面向生产级大模型推理服务的可信、高效率、自进化多智能体 RSI 系统</sub>
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](./pyproject.toml)
-[![核心零外部依赖](https://img.shields.io/badge/核心控制面依赖-零第三方_Pip_包-0f766e.svg)](./pyproject.toml)
-[![开源引擎](https://img.shields.io/badge/开源引擎-热更新基础引擎_%2B_8大场景优化包-1e3a8a.svg)](./engines/README_zh.md)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.18163-b31b1b.svg)](https://arxiv.org/abs/2612.18163)
 [![技术报告 PDF](https://img.shields.io/badge/技术报告-PDF-a61c2b.svg)](./docs/RedRSI-Serve_Technical_Report.pdf)
+[![开源引擎](https://img.shields.io/badge/开源引擎-热更新基础引擎_%2B_8大场景优化包-1e3a8a.svg)](./engines/README_zh.md)
+[![核心零外部依赖](https://img.shields.io/badge/核心控制面依赖-零第三方_Pip_包-0f766e.svg)](./pyproject.toml)
+[![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](./pyproject.toml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-[**English**](./README.md) · [**中文文档**](./README_zh.md) · [**📄 技术报告全文 (PDF)**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**报告导读 (`docs/technical_report/`)**](./docs/technical_report/README_zh.md) · [**🤖 AI 一键复现接口 (`AGENTS.md`)**](./AGENTS.md) · [**代码架构 (`docs/ARCHITECTURE.md`)**](./docs/ARCHITECTURE.md) · [**开源引擎 (`engines/`)**](./engines/README_zh.md)
+[**English**](./README.md) · [**中文文档**](./README_zh.md) · [**📝 arXiv (2612.18163)**](https://arxiv.org/abs/2612.18163) · [**📄 技术报告全文 (PDF)**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**报告导读 (`docs/technical_report/`)**](./docs/technical_report/README_zh.md) · [**🤖 AI 一键复现接口 (`AGENTS.md`)**](./AGENTS.md) · [**代码架构 (`docs/ARCHITECTURE.md`)**](./docs/ARCHITECTURE.md) · [**开源引擎 (`engines/`)**](./engines/README_zh.md)
 
 <img src="./assets/figures/fig_teaser_overview.png" width="100%" alt="RedRSI-Serve 总体加速速率、受控三臂对比加速比与长程优化上限" />
 
 </div>
+
+---
+
+## 🔥 最新动态（What's New）
+
+- **`[2026-12-11]`** 📄 **技术报告正式发布于 arXiv！** 论文 [***RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving***](https://arxiv.org/abs/2612.18163) 已正式上线 arXiv（[**arXiv:2612.18163**](https://arxiv.org/abs/2612.18163) · [**arXiv PDF**](https://arxiv.org/pdf/2612.18163) · [**仓库内 PDF**](./docs/RedRSI-Serve_Technical_Report.pdf) · [**章节代码映射导读**](./docs/technical_report/README_zh.md)）。
+- **`[2026-12-11]`** 🚀 **RedRSI-Serve `v1.0` 及 8 大场景无损优化引擎包全面开源！** 同步开源零第三方依赖多智能体 RSI 控制面（`redrsi_serve/`）、双语终端看板与网页观测台、AI Agent 一键启动协议（[`AGENTS.md`](./AGENTS.md)）、三层热更新基础引擎（`SGLang`、`vLLM`、`vLLM-Ascend`）以及 8 套可一键复现的场景无损引擎补丁包（[`engines/`](./engines/README_zh.md)）。
 
 ---
 
@@ -328,16 +337,19 @@ PYTHONPATH=. python3 -m unittest discover -s tests -v
 
 ## 技术报告与论文引用
 
-- **完整版技术报告（PDF）**：[**`docs/RedRSI-Serve_Technical_Report.pdf`**](./docs/RedRSI-Serve_Technical_Report.pdf)
+- **arXiv 论文发布（`2026-12-11`）**：[**arXiv:2612.18163**](https://arxiv.org/abs/2612.18163) · [**arXiv PDF**](https://arxiv.org/pdf/2612.18163)
+- **完整版技术报告（仓库内 PDF）**：[**`docs/RedRSI-Serve_Technical_Report.pdf`**](./docs/RedRSI-Serve_Technical_Report.pdf)
 - **技术报告摘要与章节代码映射导读**：[**`docs/technical_report/`**](./docs/technical_report/README_zh.md)
 
 ```bibtex
-@techreport{redrsi_serve2026,
-  title       = {RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving},
-  author      = {{RedRSI Team} and Juntong Wu and Junyi Chen and Yifei Liu and Rongqian Wang and Xuwei Li and Hao Zeng and Junbin Pan and Siqi Fan and Minghao Li and Liujie Zhang and Xianwei Zhao and Weihang Chen},
-  year        = {2026},
-  url         = {https://github.com/redai-studio/RedRSI-Serve},
-  note        = {Technical Report}
+@misc{redrsi_serve2026,
+  title         = {RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving},
+  author        = {Juntong Wu and Junyi Chen and Yifei Liu and Rongqian Wang and Xuwei Li and Hao Zeng and Junbin Pan and Siqi Fan and Minghao Li and Liujie Zhang and Xianwei Zhao and Weihang Chen},
+  year          = {2026},
+  eprint        = {2612.18163},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  url           = {https://arxiv.org/abs/2612.18163}
 }
 ```
 
