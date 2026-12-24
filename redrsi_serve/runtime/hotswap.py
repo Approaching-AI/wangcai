@@ -35,7 +35,8 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     introspect_model_and_engine,
 )
-from redrsi_serve.cold_runtime import activate_extensions, effective_updates, extension_key, merge_launch, resolve_cold
+from redrsi_serve.cold_candidate import cold_candidate
+from redrsi_serve.cold_runtime import activate_extensions, extension_key, graph_mismatch, merge_launch, resolve_cold
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -51,6 +52,7 @@ from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
 from redrsi_serve.reference_pack import load_pack, save_pack
+from redrsi_serve.runtime.failures import startup_rejection, transport_interrupted
 from redrsi_serve.runtime.hardware import (
     _ADMIN_KEY,
     _DECODE_ONLY_KEYS,
@@ -69,7 +71,6 @@ from redrsi_serve.runtime.hardware import (
     detect_accelerator_profile,
     detect_engine_kind,
     prefer_runtime_cuda_evidence,
-    stage_launch,
 )
 from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
@@ -206,7 +207,9 @@ class EngineHotSwapMixin:
         )
         return cls_res.recapture_decode_graph
 
-    def _allows_bf16_ulp(self, req: PatchRequest) -> bool:
+    def _allows_bf16_ulp(self, req: PatchRequest, *, resolved=False) -> bool:
+        if not resolved and getattr(self, "cold_only", False):
+            req = cold_candidate(self, req).changes
         if req.launch_updates or req.cuda_extension is not None or self.decode_host:
             return True
         qm = str(((self.model_introspection or {}).get("arch_summary") or {}).get("quant_method") or "").lower()
@@ -269,25 +272,7 @@ class EngineHotSwapMixin:
         if req.all_edits() or req.cuda_extension:
             return False
         if getattr(self, "cold_only", False):
-            if merge_launch(self.env_overrides, req.env_updates) != self.env_overrides:
-                return False
-            proposal = effective_updates(self, req)
-            base = merge_launch(self.launch_cfg, proposal.launch_updates)
-            stages = ("prefill", "decode") if self.decode_host else ("single",)
-            for stage in stages:
-                previous = getattr(self, stage + "_overrides", {})
-                updates = getattr(proposal, stage + "_launch_updates", {})
-                before, after = self.launch_cfg, base
-                if self.decode_host:
-                    before = stage_launch(self.launch_cfg, previous, stage)
-                    after = stage_launch(base, merge_launch(previous, updates), stage)
-                resolved = self.accepted_runtime_launch.get(stage) or {}
-                for key in before.keys() | after.keys():
-                    if before.get(key) != after.get(key) and (
-                        key not in after or key not in resolved or after[key] != resolved[key]
-                    ):
-                        return False
-            return True
+            return cold_candidate(self, req).is_noop()
         if req.env_updates:
             return False
         checks = []
@@ -355,8 +340,16 @@ class EngineHotSwapMixin:
         cold = getattr(self, "cold_only", False)
         if rollback_errors is None:
             rollback_errors = []
+        plan = cold_candidate(self, req) if cold else None
+        if plan and (plan.error or plan.is_noop()):
+            return {"accepted": False, "apply_mode": "precheck_reject",
+                    "reject_reason": plan.error or "No effective runtime change after queued rebase"}
+        changes = plan.changes if plan else req
         original_build_dir = getattr(self, "csrc_build_dir", None)
         original_extensions = dict(getattr(self, "_active_extensions", {}))
+        # _run_speed_once replaces both observations before the verdict is known.
+        original_observation = getattr(self, "latest_full_workload_observation", None)
+        original_breakdown = getattr(self, "latest_agent_session_breakdown", None)
         sources_map: Dict[str, str] = dict(candidate_sources or {})
         orig_launch = dict(self.launch_cfg)
         orig_env = dict(self.env_overrides)
@@ -378,11 +371,10 @@ class EngineHotSwapMixin:
         hot_commit_attempted = False
 
         hot_capable_keys = HOT_SCHED_KEYS | HOT_GRAPH_SCHED_KEYS
-        all_launch_keys = (
-            set(req.launch_updates or {})
-            | set(getattr(req, "prefill_launch_updates", None) or {})
-            | set(getattr(req, "decode_launch_updates", None) or {})
-        )
+        all_launch_keys = (set(changes.launch_updates) | set(changes.prefill_launch_updates)
+                           | set(changes.decode_launch_updates))
+        if plan:
+            all_launch_keys.update(plan.graph_keys)
         env_upd = dict(getattr(req, "env_updates", None) or {})
         needs_structural_restart = cold or self.requires_structural_reload(req, candidate_sources=sources_map)
         needs_sched_graph_recapture = not needs_structural_restart and (
@@ -418,6 +410,8 @@ class EngineHotSwapMixin:
                 self.csrc_build_dir = original_build_dir
                 self._active_extensions = original_extensions
                 self._ipc_has_native_extension = bool(original_extensions)
+                self.latest_full_workload_observation = original_observation
+                self.latest_agent_session_breakdown = original_breakdown
             self.launch_cfg = orig_launch
             self.env_overrides = orig_env
             self.prefill_overrides = orig_p_over
@@ -451,7 +445,7 @@ class EngineHotSwapMixin:
         prior_recovery_sec = 0.0
         try:
             if cold:
-                req = effective_updates(self, req)
+                req = plan.execution
                 if not self._server_dirty:
                     self._eval_phase("stop_previous_generation")
                     self._server_dirty = True
@@ -525,6 +519,20 @@ class EngineHotSwapMixin:
             graph_stages=[]
             if needs_structural_restart:
                 self.start_or_restart_server()
+                if plan and self.engine_kind == "sglang":
+                    observed = getattr(self, "candidate_runtime_launch", {}) or {}
+                    for stage, expected in plan.by_stage(bool(self.decode_host)).items():
+                        actual = observed.get(stage) or {}
+                        mismatch = graph_mismatch(expected, actual)
+                        for key in ("chunked_prefill_size", "max_prefill_tokens", "max_running_requests",
+                                    "tp_size", "pp_size", "dp_size", "ep_size"):
+                            if expected.get(key) is not None and actual.get(key) is not None and expected[key] != actual[key]:
+                                mismatch = f"{key} expected {expected[key]!r}, observed {actual[key]!r}"
+                                break
+                        if mismatch:
+                            _rollback_all(mark_server_dirty=True)
+                            return {"accepted": False, "apply_mode": "startup_reject",
+                                    "reject_reason": f"Startup configuration mismatch ({stage}): {mismatch}"}
                 rebound_syms: List[str] = []
             else:
                 rebound_syms = []
@@ -600,7 +608,7 @@ class EngineHotSwapMixin:
             self._eval_phase("accuracy")
             # Step 3: Parallel fixed-reference accuracy gate.
             acc_ok, acc_reason, _, _ = self._run_golden_accuracy(
-                record_reference=False, allow_bf16_ulp=self._allows_bf16_ulp(req)
+                record_reference=False, allow_bf16_ulp=self._allows_bf16_ulp(changes, resolved=True)
             )
             if not acc_ok:
                 _rollback_all(mark_server_dirty=needs_structural_restart)
@@ -682,8 +690,7 @@ class EngineHotSwapMixin:
                     errors = (sample.get("client_telemetry") or {}).get("error_types") or {}
                     if errors and sample["error_rate"] > 0:
                         tel["error_types"] = errors
-                        if set(errors) <= {"ConnectionRefusedError", "ConnectionResetError", "BrokenPipeError",
-                                          "TimeoutError", "IncompleteReadError", "ConnectionAbortedError"}:
+                        if transport_interrupted(self, errors):
                             tel["execution_failure"] = True
                 if full_res is not None:
                     tel.update({
@@ -881,6 +888,17 @@ class EngineHotSwapMixin:
             diagnostics = {}
             with contextlib.suppress(Exception):
                 diagnostics = self.failure_diagnostics()
+            if cold and failed_phase == "cold_restart" and not (rollback_errors or rollback_error):
+                originals = {str(p.relative_to(self.engine_dir.resolve())): data for p, data in orig_files_bytes.items()}
+                feedback = startup_rejection(exc, all_launch_keys, sources_map, originals, diagnostics)
+                if feedback:
+                    return {
+                        "accepted": False, "apply_mode": "startup_reject",
+                        "unit_test_passed": True, "byte_exact_passed": False,
+                        "gpu_eval_sec": round(time.monotonic() - t0, 2),
+                        "reject_reason": feedback,
+                        "eval_telemetry": {"failed_phase": failed_phase},
+                    }
             return {
                 "accepted": False,
                 "apply_mode": apply_mode,

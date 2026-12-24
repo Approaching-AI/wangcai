@@ -49,6 +49,13 @@ def _update_latest_symlink(run_dir: pathlib.Path) -> None:
             pass
 
 
+def _session_workload_digest(engine):
+    # The session spec can be an external JSON file whose contents change
+    # without changing the path recorded in the SLO contract.
+    suite = getattr(engine, "agent_session_suite", None)
+    return digest(suite.cfg) if suite is not None else None
+
+
 def _validate_resume(engine, args):
     """Validate the last accepted checkpoint before marking the saved board as running."""
     run_dir = engine.run_dir
@@ -63,6 +70,18 @@ def _validate_resume(engine, args):
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=engine.engine_dir):
         raise RuntimeError("Cannot resume a modified engine checkout")
     launch_file = engine.engine_dir / "orsi_accepted_launch.json"
+    stage_file = engine.engine_dir / "orsi_accepted_stage_overrides.json"
+    # status ignores untracked files and .gitignore can hide either snapshot.
+    # Validate both paths before workspace recovery reads any settings.
+    tracked = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", "HEAD", "--", launch_file.name, stage_file.name],
+        cwd=engine.engine_dir, text=True,
+    ).splitlines()
+    for path in (launch_file, stage_file):
+        if path.is_symlink() or path.exists() != (path.name in tracked) or (path.exists() and not path.is_file()):
+            raise RuntimeError(f"Cannot resume with unverified engine metadata: {path.name}")
+    if snapshot["current_commit"] != snapshot["base_commit"] and len(tracked) != 2:
+        raise RuntimeError("Accepted commit is missing launch or stage metadata")
     launch = json.loads(launch_file.read_text()) if launch_file.exists() else saved.get("baseline_launch")
     if launch != snapshot.get("current_launch"):
         raise ValueError("Accepted launch settings differ from the saved board")
@@ -72,7 +91,9 @@ def _validate_resume(engine, args):
             or saved["agent_mode"] != args.agent_mode or saved["engine_internal_only"] != args.engine_internal_only
             or saved["min_gain_pct"] != args.min_gain_pct):
         raise ValueError("Resume requires the original workload, model, engine, topology and search settings")
-    if not (engine.engine_dir / "orsi_accepted_stage_overrides.json").exists():
+    if saved.get("agent_session_config_digest") != _session_workload_digest(engine):
+        raise ValueError("Resume requires the original verified multi-turn session workload")
+    if snapshot["current_commit"] == snapshot["base_commit"]:
         if saved["initial_env_digest"] != digest(engine.env_overrides):
             raise ValueError("Resume requires the original --engine-env-json")
     engine.reference_pack = str(pathlib.Path(engine.reference_pack or saved["reference_pack_path"]).resolve())
@@ -88,6 +109,7 @@ def _write_search_protocol(engine, args, board, previous):
         "evaluation_mode": "cold_only", "agent_mode": args.agent_mode,
         "engine_internal_only": board.engine_internal_only, "min_gain_pct": args.min_gain_pct,
         "workload": engine.slo_contract, "baseline_commit": board.base_commit,
+        "agent_session_config_digest": _session_workload_digest(engine),
         "baseline_launch": board.current_launch, "initial_env_digest": digest(engine.env_overrides),
         "model_path": str(engine.model_path), "engine_kind": engine.engine_kind,
         "topology": engine.topology_summary, "decode_host": engine.decode_host, "peer_hosts": engine.peer_hosts,

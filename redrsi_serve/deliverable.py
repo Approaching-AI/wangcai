@@ -152,7 +152,7 @@ def export_out_of_the_box_deliverable(engine: Any, board: Any) -> Dict[str, Any]
     py_bin = str(getattr(engine, "python_bin", "python3") or "python3")
     eng_kind = str(getattr(engine, "engine_kind", "sglang") or "sglang")
     entry_mod = "vllm.entrypoints.openai.api_server" if eng_kind == "vllm" else "sglang.launch_server"
-    flags_fn = getattr(engine, "_dict_to_cli_flags", None)
+    flags_fn = getattr(engine, "_launch_flags", None) or getattr(engine, "_dict_to_cli_flags", None)
     cli_flags = flags_fn(launch_cfg) if callable(flags_fn) else []
     env_exports = "\n".join(
         f"export {shlex.quote(str(k))}={shlex.quote(str(v))}"

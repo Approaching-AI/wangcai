@@ -1036,7 +1036,6 @@ def _revert_active(scheduler: Any, *, recapture: bool = True) -> Dict[str, Any]:
 def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
     global _ACTIVE_BACKUP, _GRAPH_DIRTY
     action = str(cmd.get("action") or "")
-    scheduler = controller.scheduler
     if os.environ.get("OPEN_RSI_COLD_ONLY") == "1" and action not in ("ping", "operator_probe"):
         _write_rank0_status(cmd, {"ok": False, "error": "Worker mutation disabled in cold mode"})
         return False
@@ -1046,20 +1045,33 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
             _write_rank0_status(cmd,{'ok':False,'error':'Engine generation mismatch'})
             return False
         if action == "ping":
-            mr = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
             res = {
                 "ok": True,
                 "hook_active": True,
                 "run_dir": os.environ.get("OPEN_RSI_V12_CMD_DIR", ""),
                 "generation":os.environ.get('OPEN_RSI_ENGINE_GENERATION',''),
                 "resolved_launch": _resolved_runtime_launch(),
-                "execution_capabilities": _execution_capabilities(scheduler),
-                "resident_buffer_rows": _resident_buffer_rows(),
-                "weight_gb": round(float(getattr(mr, "weight_load_mem_usage", 0.0) or 0.0), 2),
-                "decode_graph_captured": bool(getattr(mr, "decode_cuda_graph_captured", False)),
             }
+            # Private backend attributes vary across SGLang versions. A cold
+            # worker can identify itself even if these optional probes fail.
+            try:
+                scheduler = controller.scheduler
+                mr = getattr(getattr(scheduler, "tp_worker", None), "model_runner", None)
+                extra = {
+                    "execution_capabilities": _execution_capabilities(scheduler),
+                    "resident_buffer_rows": _resident_buffer_rows(),
+                    "weight_gb": round(float(getattr(mr, "weight_load_mem_usage", 0.0) or 0.0), 2),
+                    "decode_graph_captured": bool(getattr(mr, "decode_cuda_graph_captured", False)),
+                }
+                json.dumps(extra)
+                res.update(extra)
+            except Exception as exc:
+                if os.environ.get("OPEN_RSI_COLD_ONLY") != "1":
+                    raise
+                res["observation_error"] = type(exc).__name__
             _write_rank0_status(cmd, res)
             return True
+        scheduler = controller.scheduler
         if action == 'operator_probe':
             from orsi_operator_probe import execute_operator_probe
             mr=getattr(getattr(scheduler,'tp_worker',None),'model_runner',None)

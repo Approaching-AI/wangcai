@@ -45,7 +45,12 @@ from redrsi_serve.governance.sandbox import (
 # Shared Optimization Kanban Board (Thread-Safe Single Source of Truth)
 # ---------------------------------------------------------------------------
 
-CPU_REJECTION_MODES = frozenset({"precheck_reject", "unit_test_reject", "syntax_reject", "compile_reject"})
+CPU_REJECTION_MODES = frozenset({"precheck_reject", "unit_test_reject", "syntax_reject", "compile_reject", "startup_reject"})
+
+
+def _context_only(reason):
+    # These proposals were never evaluated. A later parent can make them applicable.
+    return reason.startswith(("No effective runtime change", "Rebase check:", "Duplicate patch ("))
 
 
 class SharedOptimizationBoard:
@@ -171,11 +176,13 @@ class SharedOptimizationBoard:
                 self.workflow_evolution = dict(d.get("workflow_evolution") or {})
                 self._execution_failures_recent = [AttemptRecord(**r) for r in d.get("execution_failures_recent", [])]
             all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger + self._execution_failures_recent]
-            self._seq = max(all_seqs) if all_seqs else 0
+            self._seq = max([int(d.get("last_attempt_seq") or 0), *all_seqs])
             self._seen_fingerprints.clear()
             for a in self.accepted_ledger:
                 self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
             for r in self.rejected_ledger:
+                if self.cold_only and _context_only(r.reject_reason):
+                    continue
                 if self.cold_only or not any(x in r.reject_reason for x in ("Cold-restart rate gate", "Connection refused", "timed out", "System stopped:", "Scheduler error:")):
                     self._seen_fingerprints[r.fingerprint] = f"already rejected in #{r.seq_id}: {r.reject_reason[:80]}"
             for ag in (d.get("agents") or []):
@@ -432,6 +439,7 @@ class SharedOptimizationBoard:
         git_commit: str = "",
         updated_launch: Optional[Dict[str, Any]] = None,
         eval_telemetry: Optional[Dict[str, Any]] = None,
+        fingerprint: Optional[str] = None,
     ) -> AttemptRecord:
         with self._lock:
             self._seq += 1
@@ -443,7 +451,7 @@ class SharedOptimizationBoard:
             elif after_ms and after_ms > 0 and before_ms > 0:
                 speedup_pct = round(((before_ms - after_ms) / before_ms) * 100.0, 2)
 
-            fp = req.normalized_fingerprint()
+            fp = fingerprint or req.normalized_fingerprint()
             tel_dict = dict(eval_telemetry or {})
             if self.cold_only and (
                 tel_dict.get("execution_failure") or tel_dict.get("rollback_error")
@@ -481,7 +489,9 @@ class SharedOptimizationBoard:
                 journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
             if self.cold_only:
                 self._record_cold_progress(rec)
-                if tel_dict.get("execution_failure"):
+                if tel_dict.get("execution_failure") or (
+                    apply_mode == "precheck_reject" and (tel_dict.get("context_only") or _context_only(reject_reason))
+                ):
                     self._persist_unlocked()
                     return rec
             ag_info = self.agent_live.setdefault(
@@ -818,6 +828,7 @@ class SharedOptimizationBoard:
             if self.cold_only:
                 snapshot.update(
                     evaluation_mode="cold_only",
+                    last_attempt_seq=self._seq,
                     best_wave_ms=self.best_wave_ms,
                     latest_weight_cache=dict(self.latest_weight_cache),
                     execution_failures_recent=[dataclasses.asdict(r) for r in self._execution_failures_recent],

@@ -22,7 +22,9 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     verify_role_write_acl_and_hygiene,
 )
-from redrsi_serve.cold_runtime import resolve_cold
+from redrsi_serve.cold_candidate import cold_candidate
+from redrsi_serve.cold_runtime import merge_launch, resolve_cold
+from redrsi_serve.fast_screen import validate_topology_memory_coupling
 from redrsi_serve.engine import ResidentSGLangEngine
 
 
@@ -102,6 +104,15 @@ class CentralGPUScheduler:
         if self.cold_only:
             return self._native_preflight.accepted_workspace(commit)
         return self.engine.engine_dir, {"env": dict(getattr(self.engine, "env_overrides", None) or {})}
+
+    def accepted_candidate(self, req):
+        with self.board._lock:
+            commit = self.board.current_commit
+            launch = dict(self.board.current_launch)
+            observed = dict(self.board.runtime_context.get("effective_launch") or {})
+        source, stages = self.accepted_workspace(commit)
+        plan = cold_candidate(self.engine, req, baseline=launch, stages=stages, observed=observed)
+        return commit, source, stages, launch, plan
 
     def _publish_eval_phase(self, phase):
         item = self._active_item
@@ -583,7 +594,13 @@ class CentralGPUScheduler:
             fut.set_result(rec)
             return
 
-        dup_info = self.board.check_duplicate(req)
+        plan = None
+        if self.cold_only:
+            source_commit, source_dir, stages, _, plan = self.accepted_candidate(req)
+        else:
+            source_commit = self.board.current_commit
+            source_dir, stages = self.accepted_workspace(source_commit)
+        dup_info = self.board.check_duplicate(plan.changes if plan else req)
         if dup_info:
             rec = self.board.record_attempt(
                 req, accepted=False, apply_mode="precheck_reject", reject_reason=f"Duplicate patch ({dup_info})"
@@ -593,10 +610,8 @@ class CentralGPUScheduler:
 
         is_direct_mode = getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct"
         cold_only_rt = bool(getattr(self.engine, "disable_hot_runtime", False))
-        source_commit = self.board.current_commit
-        source_dir, stages = self.accepted_workspace(source_commit)
         ok, err_reason, cand_sources = _resolve_acl_verifier()(
-            req,
+            plan.acl if plan else req,
             source_dir,
             cli_schema=None if is_direct_mode else self.board.cli_schema,
             weight_resident_only=False if cold_only_rt else self.board.weight_resident_only,
@@ -605,10 +620,14 @@ class CentralGPUScheduler:
             cold_only_runtime=cold_only_rt,
             cold_only=self.cold_only,
             supports_stage_launch=bool(getattr(self.engine, "decode_host", "")),
+            has_effective_launch=plan.has_launch_change() if plan else None,
         )
+        if ok and plan and plan.error:
+            ok, err_reason = False, plan.error
         if not ok:
             rec = self.board.record_attempt(
-                req, accepted=False, apply_mode="precheck_reject", reject_reason=err_reason
+                req, accepted=False, apply_mode="precheck_reject", reject_reason=err_reason,
+                eval_telemetry={"context_only": True} if plan and plan.error else {},
             )
             fut.set_result(rec)
             return
@@ -638,6 +657,7 @@ class CentralGPUScheduler:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
                 rec=self.board.record_attempt(req,accepted=False,apply_mode='precheck_reject',
                     reject_reason='Native CPU configuration validation: '+native['reason'],
+                    fingerprint=plan.changes.normalized_fingerprint() if plan else None,
                     eval_telemetry={'native_preflight':native,'cpu_precheck_sec':round(time.monotonic()-cpu_started,4)})
                 fut.set_result(rec)
                 return
@@ -656,7 +676,8 @@ class CentralGPUScheduler:
                     with self._seq_lock:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
                 rec = self.board.record_attempt(
-                    req, accepted=False, apply_mode="compile_reject", reject_reason=c_err
+                    req, accepted=False, apply_mode="compile_reject", reject_reason=c_err,
+                    fingerprint=plan.changes.normalized_fingerprint() if plan else None,
                 )
                 fut.set_result(rec)
                 return
@@ -731,15 +752,23 @@ class CentralGPUScheduler:
                 if not self.cold_only:
                     is_cold = (self.engine.requires_structural_reload(req) if hasattr(self.engine, 'requires_structural_reload')
                                else bool(req.env_updates) or any(k not in HOT_RESIDENT_KEY_NAMES for k in all_l_keys))
+                plan = cold_candidate(self.engine, req) if self.cold_only else None
                 ok, err_reason, cand_sources = _resolve_acl_verifier()(
-                    req,
+                    plan.acl if plan else req,
                     self.engine.engine_dir,
                     cli_schema=self.board.cli_schema,
                     weight_resident_only=self.board.weight_resident_only,
                     engine_internal_only=self.board.engine_internal_only,
                     cold_only=self.cold_only,
                     supports_stage_launch=bool(getattr(self.engine, "decode_host", "")),
+                    has_effective_launch=plan.has_launch_change() if plan else None,
                 )
+                if ok and plan and plan.error:
+                    ok, err_reason = False, plan.error
+                if (ok and plan and item.source_commit != self.board.current_commit
+                        and req.launch_updates and getattr(self.team_mgr_ref, "agent_mode", "") != "direct"):
+                    parent = self.engine.launch_cfg
+                    ok, err_reason = validate_topology_memory_coupling(merge_launch(parent, req.launch_updates), parent)
                 if not ok:
                     rec = self.board.record_attempt(
                         req, accepted=False, apply_mode="precheck_reject", reject_reason=f"Rebase check: {err_reason}"
@@ -751,6 +780,11 @@ class CentralGPUScheduler:
                 if hasattr(self.engine, 'is_effective_noop') and self.engine.is_effective_noop(req):
                     rec = self.board.record_attempt(req, accepted=False, apply_mode='precheck_reject',
                                                     reject_reason='No effective runtime change after queued rebase')
+                    fut.set_result(rec)
+                    continue
+                if plan and (duplicate := self.board.check_duplicate(plan.changes)):
+                    rec = self.board.record_attempt(req, accepted=False, apply_mode="precheck_reject",
+                                                    reject_reason=f"Duplicate patch ({duplicate})")
                     fut.set_result(rec)
                     continue
                 if not self.cold_only and hasattr(self.engine, "requires_structural_reload"):
@@ -796,6 +830,7 @@ class CentralGPUScheduler:
                         git_commit=str(res.get("git_commit") or ""),
                         updated_launch=res.get("updated_launch"),
                         eval_telemetry=res.get("eval_telemetry"),
+                        fingerprint=plan.changes.normalized_fingerprint() if plan else None,
                     )
                     if rec.accepted:
                         print(

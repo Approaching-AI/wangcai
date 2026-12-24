@@ -138,6 +138,9 @@ class DirectGoalRunner:
             }
             if (raw_rec.get('eval_telemetry') or {}).get('execution_failure'):
                 result = {'execution_failure': True, 'outcome': 'unevaluated', 'retry_allowed': True}
+            elif raw_rec.get('apply_mode') == 'startup_reject':
+                result = {'accepted': False, 'apply_mode': 'startup_reject', 'outcome': 'revise_candidate',
+                          'reject_reason': raw_rec.get('reject_reason')}
         elif action == 'finish':
             self.board.request_manual_stop('Direct-goal agent finished: ' + str(proposal.get('summary', ''))[:200])
             result = {'finished': True}

@@ -95,7 +95,8 @@ class NativeLaunchPreflight:
         env.update(CUDA_VISIBLE_DEVICES='', PYTHONPATH='', OPEN_RSI_V12_HOT_HOOK='0')
         results = []
         def run(config):
-            document={'engine_root':str(snapshot),'hardware':engine.accelerator_profile,'config':config}
+            document={'engine_root':str(snapshot),'hardware':engine.accelerator_profile,'config':config,
+                      'negatable': negative_options(getattr(engine, '_cli_schema_cache', None))}
             key=hashlib.sha256(json.dumps(document,sort_keys=True).encode()).hexdigest()
             cache=root/'checks'/key;cache.mkdir(parents=True,exist_ok=True)
             inp=cache/'input.json';out=cache/'result.json'
@@ -130,17 +131,26 @@ class AcceleratorAccessBlocked(RuntimeError):
     pass
 
 
-def cli_flags(config):
+def negative_options(schema):
+    """Only emit --no-foo if the installed engine exposes both spellings."""
+    return sorted(k for k in (schema or {}) if 'no_' + k in schema and not k.startswith('no_'))
+
+
+def cli_flags(config, negatable=()):
     result = []
     for key, value in config.items():
-        if key.startswith('_') or value is None or value is False:
+        if key.startswith('_') or value is None:
+            continue
+        if value is False:
+            if key in negatable:
+                result.append('--no-' + key.replace('_', '-'))
             continue
         result.append('--' + key.replace('_', '-'))
         if value is not True:
             if isinstance(value, list):
                 result.extend(map(str, value))
             elif isinstance(value, dict):
-                result.append(json.dumps(value))
+                result.append(json.dumps(value, ensure_ascii=False))
             else:
                 result.append(str(value))
     return result
@@ -173,7 +183,7 @@ def validate(document):
     torch.cuda.mem_get_info = blocked
     from sglang.srt.server_args import prepare_server_args
     try:
-        args = prepare_server_args(cli_flags(document['config']))
+        args = prepare_server_args(cli_flags(document['config'], document.get('negatable', ())))
         if callable(getattr(args, 'resolve_once', None)):
             args.resolve_once()
         if callable(getattr(args, 'check_server_args', None)):

@@ -27,48 +27,187 @@ def merge_launch(base, updates):
     return result
 
 
-def _derive_sglang_updates(base, updates, schema):
-    """Materialize the coupled prefill and graph settings formerly computed in a live worker."""
-    result = dict(updates)
-    chunk = updates.get("chunked_prefill_size")
-    limit = base.get("max_prefill_tokens")
+_GRAPH_FLAGS = {
+    ("decode", "max_bs"): ("cuda_graph_max_bs_decode", "cuda_graph_max_bs"),
+    ("decode", "bs"): ("cuda_graph_bs_decode", "cuda_graph_bs"),
+    ("decode", "backend"): ("cuda_graph_backend_decode",),
+    ("prefill", "backend"): ("cuda_graph_backend_prefill",),
+    ("prefill", "max_bs"): ("cuda_graph_max_bs_prefill",),
+    ("prefill", "bs"): ("cuda_graph_bs_prefill",),
+    ("prefill", "max_seq_len"): ("cuda_graph_max_seq_len_prefill",),
+    ("prefill", "max_context_size"): ("cuda_graph_prefill_max_context",),
+}
+_GRAPH_KEYS = {"cuda_graph_config", "disable_cuda_graph", "disable_decode_cuda_graph",
+               "disable_prefill_cuda_graph"} | {k for flags in _GRAPH_FLAGS.values() for k in flags}
+
+
+def _graph_json(launch):
+    raw = launch.get("cuda_graph_config")
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, dict) or not all(isinstance(v, dict) for v in raw.values()):
+        return None
+    return {phase: dict(values) for phase, values in raw.items()}
+
+
+def _graph_fields(launch, *, proposal=False):
+    """Resolve SGLang's flags in order of increasing priority. False switches
+    in a proposal re-enable the phase, unlike False defaults in a ping."""
+    fields = {}
+    for phase, default in (("decode", "full"), ("prefill", "breakable")):
+        switch = launch.get(f"disable_{phase}_cuda_graph")
+        if launch.get("disable_cuda_graph") or switch:
+            fields[phase, "backend"] = "disabled"
+        if proposal and switch is False:
+            fields[phase, "backend"] = default
+    for field, flags in _GRAPH_FLAGS.items():
+        for key in flags:
+            if launch.get(key) is not None:
+                fields[field] = launch[key]
+                break
+    for phase, settings in (_graph_json(launch) or {}).items():
+        for key, value in settings.items():
+            if value is not None:
+                fields[phase, key] = value
+    return fields
+
+
+def graph_mismatch(expected_updates, observed):
+    """Report only an explicit disagreement in a worker's resolved graph settings."""
+    actual = _graph_fields(observed or {})
+    for field, value in _graph_fields(expected_updates, proposal=True).items():
+        if field in actual and actual[field] != value:
+            phase, key = field
+            return f"cuda_graph_config.{phase}.{key} expected {value!r}, observed {actual[field]!r}"
+    return ""
+
+
+def _batch_limit(sizes):
+    if isinstance(sizes, (list, tuple)) and sizes and all(type(n) is int for n in sizes):
+        return max(sizes)
+    return None
+
+
+def graph_changed_keys(before, after):
+    """Expose equivalent frozen CLI keys for changed JSON fields and aliases."""
+    old, new = _graph_fields(before), _graph_fields(after)
+    for fields in (old, new):
+        maximum = _batch_limit(fields.get(("decode", "bs")))
+        if maximum is not None:
+            fields.setdefault(("decode", "max_bs"), maximum)
+    changed = set()
+    for phase, key in old.keys() | new.keys():
+        prior, current = old.get((phase, key)), new.get((phase, key))
+        if prior != current:
+            changed.update(_GRAPH_FLAGS.get((phase, key), ()))
+            if key == "backend" and "disabled" in (prior, current):
+                changed.add(f"disable_{phase}_cuda_graph")
+    return changed
+
+
+def _derive_sglang_updates(base, updates, schema, observed=None, overrides=None):
+    """Materialize the coupled settings formerly computed in a live worker."""
+    observed, overrides = observed or {}, overrides or {}
+    changes = {**updates, **overrides}
+    result = dict(changes)
+    chunk = changes.get("chunked_prefill_size")
+    limit = observed.get("max_prefill_tokens") or base.get("max_prefill_tokens")
     if (isinstance(chunk, int) and isinstance(limit, int) and chunk > limit > 0
-            and "max_prefill_tokens" not in updates):
+            and chunk != (observed.get("chunked_prefill_size") or base.get("chunked_prefill_size"))
+            and "max_prefill_tokens" not in changes):
         result["max_prefill_tokens"] = chunk
 
-    if not updates.keys() & {"max_running_requests", "cuda_graph_max_bs_decode", "cuda_graph_max_bs",
-                             "cuda_graph_bs_decode", "cuda_graph_bs"}:
+    if not changes.keys() & (_GRAPH_KEYS | {"max_running_requests"}):
         return result
-    # Don't shadow a legacy alias with the previous value of its modern equivalent.
-    def set_alias(modern, legacy, value):
-        target = modern if modern in schema or (not schema and (modern in base or modern in updates)) else legacy
-        if schema and target not in schema:
-            return
-        result[target] = value
-        other = legacy if target == modern else modern
-        if other in base or other in updates:
-            result[other] = None
+    inherited = _graph_json(base)
+    explicit, stage = _graph_json(updates), _graph_json(overrides)
+    if inherited is None or explicit is None or stage is None:
+        return result  # Leave malformed input for the native CLI to reject.
 
-    sizes = updates.get("cuda_graph_bs_decode", updates.get("cuda_graph_bs"))
-    maximum = updates.get("cuda_graph_max_bs_decode", updates.get("cuda_graph_max_bs"))
-    if isinstance(sizes, (list, tuple)) and sizes:
-        if not ({"cuda_graph_max_bs_decode", "cuda_graph_max_bs"} & updates.keys()):
-            maximum = max(sizes)
-    elif not ({"cuda_graph_max_bs_decode", "cuda_graph_max_bs"} & updates.keys()):
-        running = updates.get("max_running_requests")
-        old_sizes = base.get("cuda_graph_bs_decode") or base.get("cuda_graph_bs") or []
-        prior = base.get("cuda_graph_max_bs_decode") or base.get("cuda_graph_max_bs") or max(old_sizes, default=0)
-        if isinstance(running, int) and isinstance(prior, int) and 0 < prior < running:
-            maximum = running
-    if isinstance(maximum, int) and maximum > 0:
-        set_alias("cuda_graph_max_bs_decode", "cuda_graph_max_bs", maximum)
-        if not ({"cuda_graph_bs_decode", "cuda_graph_bs"} & updates.keys()):
-            # Match the old capture ladder. Bound expansion for invalid proposals.
-            if maximum <= 65536:
-                ladder = [1, 2, 4, 8, *range(16, min(maximum, 256) + 1, 8), *range(272, maximum + 1, 16)]
-                sizes = sorted({n for n in ladder if n <= maximum} | {maximum})
-    if sizes is not None:
-        set_alias("cuda_graph_bs_decode", "cuda_graph_bs", sizes)
+    # Do not copy resolved defaults into the next CLI: SGLang locks every
+    # field supplied in JSON, including otherwise adaptive graph policies.
+    old = {**_graph_fields(base), **_graph_fields(observed)}
+    wanted = {}
+    # A stage can replace a global switch (including with False). Nested
+    # stage JSON replaces only the explicitly supplied fields.
+    common = {k: v for k, v in updates.items() if k not in overrides or k == "cuda_graph_config"}
+    for source in (common, overrides):
+        if source.get("disable_cuda_graph") is False and old.get(("decode", "backend")) == "disabled":
+            wanted["decode", "backend"] = "full"
+        wanted.update(_graph_fields(source, proposal=True))
+
+    prior = old.get(("decode", "max_bs")) or _batch_limit(old.get(("decode", "bs")))
+    if prior is not None:
+        old["decode", "max_bs"] = prior
+    sizes = wanted.get(("decode", "bs"))
+    maximum = wanted.get(("decode", "max_bs"))
+    running = changes.get("max_running_requests")
+    size_limit = _batch_limit(sizes)
+    if size_limit is not None:
+        # SGLang sets max_bs to max(bs) during memory resolution.
+        wanted["decode", "max_bs"] = size_limit
+    elif sizes is None:
+        if (maximum is None and isinstance(running, int) and isinstance(prior, int)
+                and 0 < prior < running
+                and running != (observed.get("max_running_requests") or base.get("max_running_requests"))):
+            maximum = wanted["decode", "max_bs"] = running
+        if isinstance(maximum, int) and maximum != prior and 0 < maximum <= 65536:
+            ladder = [1, 2, 4, 8, *range(16, min(maximum, 256) + 1, 8), *range(272, maximum + 1, 16)]
+            wanted["decode", "bs"] = sorted({n for n in ladder if n <= maximum} | {maximum})
+
+    # Render only the changed fields. A new flag outranks inherited JSON,
+    # while explicit JSON within the same proposal outranks its flat flags.
+    for key in changes.keys() & _GRAPH_KEYS:
+        if changes[key] is not None:
+            result.pop(key)
+    if "cuda_graph_config" in changes and changes["cuda_graph_config"] is None:
+        inherited = {}
+    changed = {key: val for key, val in wanted.items() if old.get(key) != val}
+    if not changed:
+        return result
+    if base.get("disable_cuda_graph") and any(
+            key == "backend" and value != "disabled" for (_, key), value in changed.items()):
+        result["disable_cuda_graph"] = False
+        for phase in ("decode", "prefill"):
+            if old.get((phase, "backend")) == "disabled":
+                changed.setdefault((phase, "backend"), "disabled")
+    if changes.get("disable_cuda_graph") and all(
+            wanted.get((phase, "backend")) == "disabled" for phase in ("decode", "prefill")):
+        result["disable_cuda_graph"] = True
+
+    modern = any({"cuda_graph_config", "cuda_graph_max_bs_decode", "cuda_graph_bs_decode"} & cfg.keys()
+                 for cfg in (base, changes, observed))
+    for (phase, key), value in changed.items():
+        flags = _GRAPH_FLAGS.get((phase, key), ())
+        nested = any(key in cfg.get(phase, {}) for cfg in (inherited, explicit, stage))
+        target = next((flag for flag in flags if flag in schema), None)
+        if not schema and flags:
+            target = flags[0] if modern else flags[-1]
+        if key == "backend":
+            switch = f"disable_{phase}_cuda_graph"
+            if base.get(switch) and value != "disabled":
+                result[switch] = False
+            if (value == "disabled" and not nested and not any(flag in base or flag in changes for flag in flags)
+                    and (not schema or switch in schema or result.get("disable_cuda_graph"))):
+                if not result.get("disable_cuda_graph"):
+                    result[switch] = True
+                continue
+        if nested or (not target and "cuda_graph_config" in schema):
+            inherited.setdefault(phase, {})[key] = value
+            result["cuda_graph_config"] = inherited
+            target = None
+        elif target:
+            result[target] = value
+        elif key == "backend" and switch in schema:
+            result[switch] = value == "disabled"
+        for flag in flags:
+            if flag in base and flag != target:
+                result[flag] = None
     return result
 
 
@@ -80,31 +219,33 @@ def effective_updates(engine, req, *, baseline=None, stages=None, observed=None)
     schema = getattr(engine, "_cli_schema_cache", {}) or {}
     if observed is None:
         observed = getattr(engine, "accepted_runtime_launch", {}) or {}
-    # A minimal launch omits engine defaults. Read them from the accepted
-    # generation, but only materialize settings affected by this proposal.
     if not engine.decode_host:
-        common = _derive_sglang_updates({**(observed.get("single") or {}), **base}, req.launch_updates, schema)
+        common = _derive_sglang_updates(base, req.launch_updates, schema, observed.get("single"))
         if req.prefill_launch_updates or req.decode_launch_updates:
             raise ValueError("Per-stage launch changes require a split prefill/decode deployment")
         return dataclasses.replace(req, launch_updates=common)
 
-    # Stage limits can differ. Do not infer a global cap from one stage and
-    # overwrite an independently sized pool on the other.
-    common = _derive_sglang_updates({}, req.launch_updates, schema)
+    # Resolve each stage independently. Share graph deltas only if both
+    # workers need the same settings, including the full merged graph JSON.
+    common = {key: value for key, value in req.launch_updates.items() if key not in _GRAPH_KEYS}
+    prior, merged = {}, {}
+    for stage in ("prefill", "decode"):
+        prior[stage] = getattr(engine, stage + "_overrides") if stages is None else stages.get(stage, {})
+        merged[stage] = _derive_sglang_updates(
+            {**base, **prior[stage]}, req.launch_updates, schema, observed.get(stage),
+            getattr(req, stage + "_launch_updates"))
+    for key in _GRAPH_KEYS & merged["prefill"].keys() & merged["decode"].keys():
+        if merged["prefill"][key] == merged["decode"][key]:
+            common[key] = merged["prefill"][key]
 
-    def stage_delta(stage, overrides):
-        prior = getattr(engine, stage + "_overrides") if stages is None else stages.get(stage, {})
-        # Explicit stage changes outrank global changes, which outrank older overrides.
-        merged = _derive_sglang_updates({**(observed.get(stage) or {}), **base, **prior},
-                                         {**req.launch_updates, **overrides}, schema)
-        delta = {k: None for k in common if k in prior}
-        delta.update({k: v for k, v in merged.items()
-                      if k in overrides or k not in common or v != common[k]})
+    def stage_delta(stage):
+        delta = {k: None for k in common if k in prior[stage]}
+        delta.update({k: v for k, v in merged[stage].items() if k not in common or v != common[k]})
         return delta
 
     return dataclasses.replace(req, launch_updates=common,
-                               prefill_launch_updates=stage_delta("prefill", req.prefill_launch_updates),
-                               decode_launch_updates=stage_delta("decode", req.decode_launch_updates))
+                               prefill_launch_updates=stage_delta("prefill"),
+                               decode_launch_updates=stage_delta("decode"))
 
 
 def extension_key(extension):

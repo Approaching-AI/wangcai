@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 
 
@@ -75,14 +75,11 @@ class PatchRequest:
             }
             for e in self.all_edits()
         ]
-        ext_fp = (
-            re.sub(r"\s+", " ", (self.cuda_extension.cuda_source + " " + self.cuda_extension.cpp_source).strip())
-            if self.cuda_extension
-            else ""
-        )
         payload = {
             "edits": ed_list,
-            "ext": ext_fp,
+            # Match the native build inputs, including module identity and
+            # compiler definitions. Distinct binaries need distinct verdicts.
+            "ext": asdict(self.cuda_extension) if self.cuda_extension else "",
             "launch": self.launch_updates,
             "env": self.env_updates,
             "p_launch": self.prefill_launch_updates,

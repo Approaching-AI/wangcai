@@ -642,6 +642,7 @@ def verify_role_write_acl_and_hygiene(
     cold_only_runtime: bool = False,
     cold_only: bool = False,
     supports_stage_launch: bool = False,
+    has_effective_launch: Optional[bool] = None,
 ) -> Tuple[bool, str, Dict[str, str]]:
     """Enforce zero-trust role write boundaries, live CLI schema choices, frozen-core lock, and multi-edit AST hygiene."""
     acl = ROLE_WRITE_ACLS.get(req.role)
@@ -753,7 +754,10 @@ def verify_role_write_acl_and_hygiene(
 
     # Keep the source-only initialization boundary independent of how a
     # candidate is loaded. cold_only_runtime is the older direct-mode bypass.
-    if edits and not merged_launch_checks and not startup and (cold_only or not (bare_direct_mode or cold_only_runtime)):
+    # A null reset of an absent option or an equivalent graph alias still
+    # needs ACL validation, but cannot convert a source-only edit into a mixed one.
+    launch_changed = bool(merged_launch_checks) if has_effective_launch is None else has_effective_launch
+    if edits and not launch_changed and not startup and (cold_only or not (bare_direct_mode or cold_only_runtime)):
         init_only = True
         for ed in edits:
             sym = (ed.symbol_name or "").strip().lower()
@@ -856,8 +860,11 @@ def verify_role_write_acl_and_hygiene(
             declared_symbols_by_file.setdefault(rel, []).append(ed.symbol_name.split(".", 1)[0].strip())
 
     # 4. Full AST syntax check + Symbol-level fence on every modified Python file
+    init_only_candidate = cold_only and not startup and not launch_changed
+    changed_init, changed_other = False, False
     for rel, final_src in working_sources.items():
         if not rel.endswith(".py"):
+            changed_other = True
             continue
         orig_src = orig_sources[rel]
         try:
@@ -903,5 +910,22 @@ def verify_role_write_acl_and_hygiene(
                     {},
                 )
 
+        if init_only_candidate and ast.dump(old_tree) != ast.dump(new_tree):
+            # Edits often declare only the class and replace one statement.
+            # Compare the actual trees with constructors and loaders removed.
+            for tree in (old_tree, new_tree):
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.Module, ast.ClassDef)):
+                        node.body = [item for item in node.body if not (
+                            isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and (item.name == "__init__" or "load_weights" in item.name)
+                        )]
+            if ast.dump(old_tree) == ast.dump(new_tree):
+                changed_init = True
+            else:
+                changed_other = True
+
+    if changed_init and not changed_other:
+        return False, "CPU Hygiene Gate: Changes confined to __init__ or load_weights are outside scope.", {}
     return True, "ok", working_sources
 

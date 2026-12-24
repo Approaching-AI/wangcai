@@ -132,6 +132,10 @@ def bypass_reason(engine, launch):
         return "multi-node"
     if getattr(engine, "_ipc_has_native_extension", False):
         return "native extension"
+    # DFlashWorkerV2 may copy the draft's trained mask embedding directly
+    # into the target model. A rejected candidate must not mutate the daemon.
+    if str(launch.get("speculative_algorithm") or "").strip().upper() == "DFLASH":
+        return "DFLASH may modify target embeddings"
     if any(launch.get(key) for key in ("enable_eplb", "enable_lora", "lora_paths",
                                        "enable_memory_saver", "cpu_offload_gb", "enable_weights_cpu_backup",
                                        "enable_draft_weights_cpu_backup", "ple_offload_embedding",
@@ -323,7 +327,7 @@ def _spawn(engine, launch, env, groups, tp, pp):
         # The standalone launcher uses SGLang's own ServerArgs parser. Pass
         # all resolved flags, including revision, quantization and layout.
         argv = [engine.python_bin, "-m", "sglang.srt.weight_cache.daemon",
-                *engine._dict_to_cli_flags(config)]
+                *engine._launch_flags(config)]
         log_path = engine.run_dir / f"weight-cache-g{index}-{engine._generation_id}.log"
         with log_path.open("w", encoding="utf-8") as log:
             proc = subprocess.Popen(argv, cwd=str(engine.engine_dir), env=wc_env,

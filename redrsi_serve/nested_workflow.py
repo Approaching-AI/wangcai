@@ -315,19 +315,26 @@ class ParallelNestedWorkflowRunner:
             if dead_err:
                 return False, dead_err
 
-        with self.board._lock:
-            commit = self.board.current_commit
-            accepted_launch = dict(self.board.current_launch)
-        source_dir, _ = self.scheduler.accepted_workspace(commit)
+        plan = None
+        if self.cold_only:
+            _, source_dir, _, accepted_launch, plan = self.scheduler.accepted_candidate(req)
+        else:
+            with self.board._lock:
+                commit = self.board.current_commit
+                accepted_launch = dict(self.board.current_launch)
+            source_dir, _ = self.scheduler.accepted_workspace(commit)
         ok_acl, acl_err, cand_sources = verify_role_write_acl_and_hygiene(
-            req,
+            plan.acl if plan else req,
             source_dir,
             cli_schema=self.board.cli_schema,
             weight_resident_only=self.board.weight_resident_only,
             engine_internal_only=self.board.engine_internal_only,
             cold_only=self.cold_only,
             supports_stage_launch=bool(getattr(self.scheduler.engine, "decode_host", "")),
+            has_effective_launch=plan.has_launch_change() if plan else None,
         )
+        if ok_acl and plan and plan.error:
+            ok_acl, acl_err = False, plan.error
         if not ok_acl:
             # Attach exact verbatim snippet if search_code failed to match!
             extra_snip = ""
@@ -343,7 +350,7 @@ class ParallelNestedWorkflowRunner:
             if not ok:
                 return False, err
 
-        dup = self.board.check_duplicate(req)
+        dup = self.board.check_duplicate(plan.changes if plan else req)
         if dup:
             return False, f"Duplicate preflight blocked: candidate matches prior attempt ({dup}). Propose a distinct evidence-backed candidate."
 

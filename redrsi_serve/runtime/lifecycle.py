@@ -72,7 +72,66 @@ from redrsi_serve.runtime.hardware import (
 )
 from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
+from redrsi_serve.launch_preflight import cli_flags, negative_options
 from . import weight_cache
+
+
+class ColdWorkerIdentityError(RuntimeError):
+    """A healthy endpoint could not be tied to the generation being started."""
+
+
+def _verify_cold_listener(pid, port, run_dir, generation):
+    """Verify a launcher and its listening sockets. Also runs standalone over SSH."""
+    import os
+    from pathlib import Path
+
+    root = Path("/proc") / str(int(pid))
+
+    def birth():
+        fields = (root / "stat").read_text().rsplit(")", 1)[1].split()
+        if fields[0] in ("Z", "X"):
+            raise RuntimeError("launcher is no longer running")
+        return fields[19]
+
+    started = birth()
+    markers = (root / "environ").read_bytes().split(b"\0")
+    if not generation or any(os.fsencode(key + "=" + str(value)) not in markers for key, value in (
+        ("OPEN_RSI_V12_CMD_DIR", run_dir), ("OPEN_RSI_ENGINE_GENERATION", generation),
+    )):
+        raise RuntimeError("launcher run directory or generation mismatch")
+
+    # A live launcher alone does not rule out an older server on the port.
+    # Require every listening inode (including SO_REUSEPORT) to belong to
+    # the tagged launcher or its children, e.g. Uvicorn HTTP workers.
+    sockets = set()
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if not table.exists():
+            continue
+        for row in table.read_text().splitlines()[1:]:
+            fields = row.split()
+            if fields[3] == "0A" and int(fields[1].split(":")[1], 16) == int(port):
+                sockets.add("socket:[" + fields[9] + "]")
+    if not sockets:
+        raise RuntimeError("no listening socket on expected port")
+    pending, seen = [root], set()
+    while pending and sockets:
+        process = pending.pop()
+        if process in seen:
+            continue
+        seen.add(process)
+        try:
+            for fd in (process / "fd").iterdir():
+                try:
+                    sockets.discard(os.readlink(fd))
+                except FileNotFoundError:
+                    continue
+            if sockets:
+                for task in (process / "task").glob("*/children"):
+                    pending.extend(Path("/proc") / child for child in task.read_text().split())
+        except FileNotFoundError:
+            continue
+    if sockets or birth() != started:
+        raise RuntimeError("listening socket is not owned by the current launcher")
 
 
 def first_boot_timeout_for(vendor: str, env_override: Optional[str] = None) -> float:
@@ -359,21 +418,10 @@ class EngineLifecycleMixin:
         (self.run_dir/'worker_identity.json').write_text(json.dumps(workers,indent=2))
         return workers
 
-    @staticmethod
-    def _dict_to_cli_flags(cfg_map: Dict[str, Any]) -> List[str]:
-        out: List[str] = []
-        for k, v in cfg_map.items():
-            if k.startswith("_") or v is None or v is False:
-                continue
-            out.append("--" + k.replace("_", "-"))
-            if v is not True:
-                if isinstance(v, list):
-                    out.extend(str(x) for x in v)
-                elif isinstance(v, dict):
-                    out.append(json.dumps(v, ensure_ascii=False))
-                else:
-                    out.append(str(v))
-        return out
+    _dict_to_cli_flags = staticmethod(cli_flags)
+
+    def _launch_flags(self, config):
+        return cli_flags(config, negative_options(getattr(self, "_cli_schema_cache", None)))
 
     # --------------------------------------- Resident Weight Cache & RAM Prewarm
 
@@ -626,6 +674,59 @@ class EngineLifecycleMixin:
                 pathlib.Path(stale_p).unlink()
         return False
 
+    def _verify_cold_sglang(self, *, router=False):
+        """Prefer scheduler readback, falling back to OS ownership if the hook is unavailable."""
+        self._hook_supported = False
+        reason = "observation hook disabled"
+        if not getattr(self, "disable_hot_runtime", False):
+            try:
+                ok, info = self._send_hook_cmd({"action": "ping"}, timeout=5.0)
+            except Exception as exc:
+                reason = type(exc).__name__
+            else:
+                info = info if isinstance(info, dict) else {}
+                run, generation = info.get("run_dir"), info.get("generation")
+                if (run and run != str(self.run_dir)) or (generation and generation != self._generation_id):
+                    raise ColdWorkerIdentityError("SGLang ping returned another run or generation")
+                if ok and info.get("hook_active") and run and generation:
+                    # _send_hook_cmd checks both identities before combining a split ping.
+                    stages = info.get("resolved_launch_by_stage") if self.decode_host else {
+                        "single": info.get("resolved_launch")
+                    }
+                    stages = stages if isinstance(stages, dict) else {}
+                    self.candidate_runtime_launch = {
+                        name: dict(stages[name]) if isinstance(stages.get(name), dict) else {}
+                        for name in (("prefill", "decode") if self.decode_host else ("single",))
+                    }
+                    self._hook_supported = True
+                    return
+                reason = "missing or incomplete ping"
+
+        stage = "prefill" if self.decode_host else "single"
+        try:
+            markers = (str(self.run_dir), self._generation_id)
+            _verify_cold_listener(self.proc.pid, self.prefill_port if self.decode_host else self.port, *markers)
+            if self.decode_host:
+                stage = "decode"
+                pid_path = str(self.run_dir / "decode_worker.pid")
+                script = inspect.getsource(_verify_cold_listener) + (
+                    f"\nfrom pathlib import Path\n"
+                    f"_verify_cold_listener(int(Path({pid_path!r}).read_text()), {self.decode_port!r}, *{markers!r})\n"
+                    "print('verified')\n"
+                )
+                result = self._run_decode_ssh(
+                    f"{shlex.quote(self.python_bin)} -c {shlex.quote(script)}", timeout=8.0,
+                )
+                if result.returncode or result.stdout.strip().splitlines()[-1:] != ["verified"]:
+                    raise RuntimeError("remote launcher or listening socket could not be verified")
+                if router:
+                    stage = "router"
+                    _verify_cold_listener(self.router_proc.pid, self.port, *markers)
+        except Exception as exc:
+            raise ColdWorkerIdentityError(
+                f"Cannot verify SGLang {stage} identity after {reason}: {exc}"
+            ) from exc
+
     def start_or_restart_server(self) -> None:
         if not getattr(self, "cold_only", False):
             return self._start_server_once()
@@ -647,6 +748,7 @@ class EngineLifecycleMixin:
                                                 startup_sec=round(time.monotonic() - started, 3))
 
     def _start_server_once(self, *, full_load=False) -> None:
+        self.candidate_runtime_launch = {}
         if self._stop_requested.is_set():raise InterruptedError('Engine startup cancelled')
         cold = getattr(self, "cold_only", False)
         boot_preview = dict(self.launch_cfg)
@@ -749,7 +851,7 @@ class EngineLifecycleMixin:
                         p_idx, p_host = idx_and_host
                         peer_cfg = dict(boot_launch)
                         peer_cfg["data_parallel_start_rank"] = p_idx * dp_local
-                        peer_argv = [*self._launch_module_args(), "--headless", *self._dict_to_cli_flags(peer_cfg)]
+                        peer_argv = [*self._launch_module_args(), "--headless", *self._launch_flags(peer_cfg)]
                         peer_log = self.run_dir / f"peer-{p_idx}-{p_host}-{ts}.log"
                         spawner_py = (
                             "import fcntl, os, pathlib, socket, struct, subprocess\n"
@@ -799,7 +901,7 @@ class EngineLifecycleMixin:
                         p_idx, p_host = idx_and_host
                         peer_cfg = dict(boot_launch)
                         peer_cfg["node_rank"] = p_idx
-                        peer_argv = [*self._launch_module_args(), "--headless", *self._dict_to_cli_flags(peer_cfg)]
+                        peer_argv = [*self._launch_module_args(), "--headless", *self._launch_flags(peer_cfg)]
                         peer_log = self.run_dir / f"peer-tp-{p_idx}-{p_host}-{ts}.log"
                         spawner_py = (
                             "import os, pathlib, subprocess\n"
@@ -818,7 +920,7 @@ class EngineLifecycleMixin:
                         for fut in [pool.submit(_spawn_tp_peer, (i + 1, h)) for i, h in enumerate(self.peer_hosts)]:
                             fut.result()
 
-            argv = [*self._launch_module_args(), "--host", master_host_bind, "--port", str(self.port), *self._dict_to_cli_flags(boot_launch)]
+            argv = [*self._launch_module_args(), "--host", master_host_bind, "--port", str(self.port), *self._launch_flags(boot_launch)]
             log_path = self.run_dir / f"engine-{ts}.log"
             self._active_log_paths = [log_path]
             log_f = log_path.open("w", encoding="utf-8")
@@ -901,7 +1003,9 @@ class EngineLifecycleMixin:
                     raise RuntimeError(f"Engine exited during startup: {err_lines[-1] if err_lines else log_txt[-400:].strip()}")
                 try:
                     _resolve_engine_hook('_http_json', _http_json)(self.port, "/health", timeout=3.0)
-                    if getattr(self, "disable_hot_runtime", False):
+                    if cold and self.engine_kind == "sglang":
+                        self._verify_cold_sglang()
+                    elif getattr(self, "disable_hot_runtime", False):
                         self._hook_supported = False
                     elif self.engine_kind == "sglang":
                         ok, info = self._send_hook_cmd({"action": "ping"}, timeout=5.0)
@@ -920,7 +1024,7 @@ class EngineLifecycleMixin:
                     if self.baseline_startup_sec <= 0.0:
                         self.baseline_startup_sec = round(time.monotonic() - t_boot, 2)
                     return
-                except weight_cache.IPCStartupError:
+                except (weight_cache.IPCStartupError, ColdWorkerIdentityError):
                     raise
                 except Exception:
                     pass
@@ -950,7 +1054,7 @@ class EngineLifecycleMixin:
             d_cfg.update(disaggregation_ib_device=ib_devs)
 
         # 1. Start Decode (`D`) remotely on `decode_host` with `close_fds=True` so SSH returns in <0.05s!
-        d_argv = [*self._launch_module_args(), "--host", "0.0.0.0", "--port", str(self.decode_port), *self._dict_to_cli_flags(d_cfg)]
+        d_argv = [*self._launch_module_args(), "--host", "0.0.0.0", "--port", str(self.decode_port), *self._launch_flags(d_cfg)]
         d_log = self.run_dir / f"decode-{ts}.log"
         self._active_decode_log = d_log
         d_env_sub = {
@@ -972,7 +1076,7 @@ class EngineLifecycleMixin:
             raise RuntimeError(f"Failed launching Decode server on {self.decode_host}: {r_d.stderr or r_d.stdout}")
 
         # 2. Start Prefill (`P`) locally on `master` simultaneously!
-        p_argv = [*self._launch_module_args(), "--host", "0.0.0.0", "--port", str(self.prefill_port), *self._dict_to_cli_flags(p_cfg)]
+        p_argv = [*self._launch_module_args(), "--host", "0.0.0.0", "--port", str(self.prefill_port), *self._launch_flags(p_cfg)]
         p_log = self.run_dir / f"prefill-{ts}.log"
         self._active_log_paths = [p_log]
         p_log_f = p_log.open("w", encoding="utf-8")
@@ -1002,7 +1106,9 @@ class EngineLifecycleMixin:
                 with contextlib.suppress(Exception):
                     _resolve_engine_hook('_http_json', _http_json)(self.decode_port, "/health", timeout=3.0, host=self.decode_host)
                     d_ready = True
-            if p_ready and d_ready and not getattr(self, "disable_hot_runtime", False):
+            if p_ready and d_ready and cold and self.engine_kind == "sglang":
+                self._verify_cold_sglang()
+            elif p_ready and d_ready and not getattr(self, "disable_hot_runtime", False):
                 # /health can belong to a prior deployment still draining.
                 # Both rank groups must acknowledge a command from this run directory.
                 try:
@@ -1057,9 +1163,11 @@ class EngineLifecycleMixin:
             if self._stop_requested.is_set():raise InterruptedError('Router startup cancelled')
             if self.router_proc.poll() is not None:
                 raise RuntimeError("sglang_router exited unexpectedly")
-            with contextlib.suppress(Exception):
+            try:
                 _resolve_engine_hook('_http_json', _http_json)(self.port, "/health", timeout=2.0)
-                if getattr(self, "disable_hot_runtime", False):
+                if cold and self.engine_kind == "sglang":
+                    self._verify_cold_sglang(router=True)
+                elif getattr(self, "disable_hot_runtime", False):
                     self._hook_supported = False
                 else:
                     ok_h, _ = self._send_hook_cmd({"action": "ping"}, timeout=8.0)
@@ -1071,6 +1179,10 @@ class EngineLifecycleMixin:
                 if self.baseline_startup_sec <= 0.0:
                     self.baseline_startup_sec = round(time.monotonic() - t_boot, 2)
                 return
+            except ColdWorkerIdentityError:
+                raise
+            except Exception:
+                pass
             time.sleep(0.3)
         self.stop_server()
         raise RuntimeError("sglang_router startup timed out")
