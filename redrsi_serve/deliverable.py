@@ -12,12 +12,41 @@ Generates a self-contained, directly deployable artifact directory `<run_dir>/de
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import pathlib
+import re
 import shlex
+import shutil
 import subprocess
+import tempfile
 import time
 from typing import Any, Dict, List
+
+
+def _export_accepted_extensions(run_dir: pathlib.Path, out_dir: pathlib.Path, manifest: Dict[str, str]) -> None:
+    """Copy only the exact libraries activated for the accepted manifest."""
+    # This is the immutable active directory created by cold_runtime.activate_extensions.
+    # The working directory and engine.csrc_build_dir may already be testing another build.
+    key = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    active = run_dir / "csrc_ext" / "active" / key
+    destination = out_dir / "native_extensions"
+    with tempfile.TemporaryDirectory(dir=out_dir, prefix=".extensions-") as staging:
+        prepared = pathlib.Path(staging) / "next"
+        prepared.mkdir()
+        for name, build_id in manifest.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,48}", name) or not re.fullmatch(r"[0-9a-f]{64}", build_id):
+                raise ValueError("Invalid accepted extension manifest")
+            library = active / (name + ".so")
+            if not library.is_file() or library.is_symlink() or active.is_symlink():
+                raise FileNotFoundError(f"Missing accepted native extension {name}")
+            shutil.copy2(library, prepared / library.name)
+        # Replace the complete export to drop stale modules, including when
+        # this accepted snapshot no longer needs any native extensions.
+        if destination.exists() or destination.is_symlink():
+            destination.rename(pathlib.Path(staging) / "previous")
+        if manifest:
+            prepared.rename(destination)
 
 
 def export_out_of_the_box_deliverable(engine: Any, board: Any) -> Dict[str, Any]:
@@ -29,6 +58,38 @@ def export_out_of_the_box_deliverable(engine: Any, board: Any) -> Dict[str, Any]
     engine_dir: pathlib.Path = pathlib.Path(engine.engine_dir)
     base_commit = str(getattr(board, "base_commit", "") or "").strip()
     cur_commit = str(getattr(board, "current_commit", "") or "").strip()
+    cold_only = getattr(engine, "cold_only", False) is True or getattr(board, "cold_only", False) is True
+    launch_cfg = dict(getattr(engine, "launch_cfg", None) or getattr(board, "current_launch", None) or {})
+    env = dict(getattr(engine, "env_overrides", None) or {})
+    extensions = {}
+    if cold_only:
+        if cur_commit and cur_commit != base_commit:
+            def accepted_snapshot(name: str) -> Dict[str, Any]:
+                result = subprocess.run(
+                    ["git", "show", f"{cur_commit}:{name}"], cwd=engine_dir,
+                    capture_output=True, text=True, check=True,
+                )
+                return json.loads(result.stdout)
+
+            launch_cfg = accepted_snapshot("orsi_accepted_launch.json")
+            stages = accepted_snapshot("orsi_accepted_stage_overrides.json")
+            extensions = stages.get("extensions") or {}
+            env = stages.get("env") or {}
+        else:
+            # Only a baseline is available. Never infer accepted settings from
+            # the mutable engine state while another candidate may be running.
+            launch_cfg = dict(getattr(board, "current_launch", None) or {})
+            env = {}
+        # Controller-only observation hooks and sockets are absent in a standalone engine.
+        if launch_cfg.get("worker_extension_cls") == "orsi_vllm_worker.RSIWorkerExtension":
+            launch_cfg.pop("worker_extension_cls")
+        profiler = launch_cfg.get("profiler_config")
+        if isinstance(profiler, dict) and profiler.get("torch_profiler_dir") == str(run_dir / "vllm_profiles"):
+            launch_cfg.pop("profiler_config")
+        for key in ("weight_cache_mode", "weight_cache_socket", "weight_cache_timeout"):
+            launch_cfg.pop(key, None)
+        env = {k: v for k, v in env.items() if k != "PYTHONPATH" and not k.startswith(("OPEN_RSI_", "SGLANG_WEIGHT_CACHE_"))}
+        _export_accepted_extensions(run_dir, out_dir, extensions)
 
     patch_text = ""
     changed_files: List[str] = []
@@ -91,12 +152,16 @@ def export_out_of_the_box_deliverable(engine: Any, board: Any) -> Dict[str, Any]
     py_bin = str(getattr(engine, "python_bin", "python3") or "python3")
     eng_kind = str(getattr(engine, "engine_kind", "sglang") or "sglang")
     entry_mod = "vllm.entrypoints.openai.api_server" if eng_kind == "vllm" else "sglang.launch_server"
-    launch_cfg = dict(getattr(engine, "launch_cfg", None) or getattr(board, "current_launch", None) or {})
     flags_fn = getattr(engine, "_dict_to_cli_flags", None)
     cli_flags = flags_fn(launch_cfg) if callable(flags_fn) else []
     env_exports = "\n".join(
         f"export {shlex.quote(str(k))}={shlex.quote(str(v))}"
-        for k, v in sorted((getattr(engine, "env_overrides", None) or {}).items())
+        for k, v in sorted(env.items())
+    )
+    extension_path = (
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        'export PYTHONPATH="${SCRIPT_DIR}/native_extensions${PYTHONPATH:+:${PYTHONPATH}}"\n'
+        if extensions else ""
     )
     cmd_line = " ".join(shlex.quote(x) for x in [py_bin, "-m", entry_mod, *cli_flags])
 
@@ -106,6 +171,7 @@ def export_out_of_the_box_deliverable(engine: Any, board: Any) -> Dict[str, Any]
         "set -euo pipefail\n"
         f"# RedRSI-Serve Verified Out-of-the-Box Startup Script ({board.model_name} @ {board.topology_summary})\n"
         + (env_exports + "\n" if env_exports else "")
+        + extension_path
         + f"exec {cmd_line}\n",
         encoding="utf-8",
     )
@@ -145,6 +211,8 @@ def export_out_of_the_box_deliverable(engine: Any, board: Any) -> Dict[str, Any]
             for a in acc_items
         ],
     }
+    if cold_only:
+        report["native_extensions"] = extensions
     (out_dir / "VERIFICATION_REPORT.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -159,8 +227,14 @@ def export_out_of_the_box_deliverable(engine: Any, board: Any) -> Dict[str, Any]
         "## Quick Apply & Launch",
         "```bash",
         "bash apply_patch.sh /path/to/engine_repo",
-        "PYTHONPATH=/path/to/engine_repo/python bash start_server.sh",
+        "PYTHONPATH=/path/to/engine_repo" + ("" if eng_kind == "vllm" else "/python") + " bash start_server.sh",
         "```",
     ]
+    if extensions:
+        readme_lines.extend([
+            "",
+            "Keep `native_extensions/` beside `start_server.sh`. The script adds the accepted libraries "
+            "to PYTHONPATH. Use a deployment with a compatible Python, PyTorch and accelerator ABI.",
+        ])
     (out_dir / "README.md").write_text("\n".join(readme_lines) + "\n", encoding="utf-8")
     return report

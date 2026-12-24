@@ -86,11 +86,29 @@ _PREFILL_ONLY_KEYS = frozenset({
 })
 _DECODE_ONLY_KEYS = frozenset({
     "cuda_graph_max_bs_decode",
+    "cuda_graph_max_bs",
+    "cuda_graph_bs_decode",
     "cuda_graph_bs",
     "decode_attention_backend",
     "disaggregation_decode_extra_slots",
     "linear_attn_decode_backend",
 })
+
+
+def uses_dp_pool(launch):
+    mode = str(launch.get("disaggregation_mode") or "").strip().lower()
+    return mode in ("dp_pool", "null", "none", "disabled", "symmetric")
+
+
+def stage_launch(launch, overrides, stage):
+    """Resolve the same two-node launch for CPU checks, no-op detection and actual workers."""
+    combined = {**launch, **overrides}
+    if uses_dp_pool(launch):
+        return {k: v for k, v in combined.items() if not k.startswith(("_", "disagg"))}
+    excluded = _DECODE_ONLY_KEYS if stage == "prefill" else _PREFILL_ONLY_KEYS
+    resolved = {k: v for k, v in combined.items() if not k.startswith("_") and k not in excluded}
+    resolved.update(disaggregation_mode=stage, disaggregation_transfer_backend="mooncake")
+    return resolved
 
 
 def _http_json_url(url: str, data: Any = None, timeout: float = 60.0, admin: bool = False, extra_headers=None) -> Any:

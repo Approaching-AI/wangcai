@@ -71,6 +71,9 @@ IMMUTABLE_LAUNCH_KEYS = frozenset({
 })
 
 HOT_RESIDENT_KEY_NAMES = SGLANG_ALL_HOT_KEYS
+# Worker / weight daemon coordination belongs to the controller. A candidate
+# must not silently change the socket, bypass a reload, or disable verification.
+COLD_MANAGED_LAUNCH_KEYS = frozenset({"weight_cache_mode", "weight_cache_socket", "weight_cache_timeout"})
 
 ROLE_WRITE_ACLS: Dict[str, Dict[str, Any]] = {
     "schedule": {
@@ -290,6 +293,7 @@ def allowed_launch_keys_for_role(
     cli_schema: Optional[Dict[str, Dict[str, Any]]] = None,
     weight_resident_only: bool = False,
     engine_internal_only: bool = False,
+    cold_only: bool = False,
 ) -> List[str]:
     """Dynamically compute valid launch flags for `role` from the live engine `--help` schema."""
     if engine_internal_only:
@@ -303,6 +307,8 @@ def allowed_launch_keys_for_role(
         if x.strip()
     }
     blocked_keys = IMMUTABLE_LAUNCH_KEYS | forbidden_env
+    if cold_only:
+        blocked_keys |= COLD_MANAGED_LAUNCH_KEYS
     pat = re.compile(str(acl.get("cli_key_regex") or r"$^"))
     if cli_schema:
         keys = sorted(
@@ -328,7 +334,7 @@ def allowed_launch_keys_for_role(
         keys = sorted(k for k in fallback_pool if k not in blocked_keys and pat.search(k))
     if role == "kernel_norm":
         return [k for k in keys if k in HOT_RESIDENT_KEY_NAMES]
-    if weight_resident_only:
+    if weight_resident_only and not cold_only:
         return [k for k in keys if k in HOT_RESIDENT_KEY_NAMES]
     return keys
 
@@ -634,11 +640,21 @@ def verify_role_write_acl_and_hygiene(
     engine_internal_only: bool = False,
     bare_direct_mode: bool = False,
     cold_only_runtime: bool = False,
+    cold_only: bool = False,
+    supports_stage_launch: bool = False,
 ) -> Tuple[bool, str, Dict[str, str]]:
     """Enforce zero-trust role write boundaries, live CLI schema choices, frozen-core lock, and multi-edit AST hygiene."""
     acl = ROLE_WRITE_ACLS.get(req.role)
     if acl is None:
         return False, f"Unknown agent role: {req.role!r} (valid roles: {sorted(ROLE_WRITE_ACLS)})", {}
+
+    if cold_only and not supports_stage_launch and (req.prefill_launch_updates or req.decode_launch_updates):
+        return (
+            False,
+            "Stage overrides require a split prefill/decode deployment. "
+            "Use launch_overrides for this topology and leave both stage maps empty.",
+            {},
+        )
 
     edits = req.all_edits()
     merged_launch_checks: Dict[str, Any] = {}
@@ -662,13 +678,17 @@ def verify_role_write_acl_and_hygiene(
     if req.env_updates:
         forbidden_env = {"CUDA_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "PYTHONPATH", "PATH", "LD_PRELOAD"}
         for ek in req.env_updates:
-            if str(ek).strip() in forbidden_env or str(ek).startswith("OPEN_RSI_"):
+            name = str(ek).strip()
+            if (name in forbidden_env or name.startswith("OPEN_RSI_")
+                    or (cold_only and name.startswith("SGLANG_WEIGHT_CACHE_"))):
                 return False, f"Environment variable {ek!r} is protected and cannot be modified", {}
-
-    is_hot_only_req = all(k in HOT_RESIDENT_KEY_NAMES for k in merged_launch_checks)
 
     # 1. Check launch_updates / stage_launch_updates ACL + live extracted engine CLI Schema
     if merged_launch_checks:
+        if cold_only:
+            for key in merged_launch_checks:
+                if str(key).strip().lstrip("-").replace("-", "_") in COLD_MANAGED_LAUNCH_KEYS:
+                    return False, f"Launch key {key!r} is managed by the controller", {}
         forbidden_launch_env = {
             x.strip().replace("-", "_")
             for x in os.environ.get("ORSI_FORBIDDEN_LAUNCH_KEYS", "").split(",")
@@ -679,11 +699,18 @@ def verify_role_write_acl_and_hygiene(
                 if lk in IMMUTABLE_LAUNCH_KEYS or lk in forbidden_launch_env:
                     return False, f"Launch key {lk!r} is strictly immutable (lossless deployment contract lock)", {}
         else:
-            allowed_l = set(allowed_launch_keys_for_role(req.role, cli_schema, weight_resident_only=weight_resident_only))
-            for lk, lv in merged_launch_checks.items():
+            allowed_l = set(allowed_launch_keys_for_role(
+                req.role, cli_schema, weight_resident_only=weight_resident_only, cold_only=cold_only,
+            ))
+            # Validate each stage. A decode override cannot mask an invalid
+            # value of the same flag for prefill or the common launch.
+            for lk, lv in (
+                item for updates in (req.launch_updates, req.prefill_launch_updates, req.decode_launch_updates)
+                for item in (updates or {}).items()
+            ):
                 if lk in IMMUTABLE_LAUNCH_KEYS or lk in forbidden_launch_env:
                     return False, f"Launch key {lk!r} is strictly immutable (lossless deployment contract lock)", {}
-                if weight_resident_only and lk not in HOT_RESIDENT_KEY_NAMES:
+                if weight_resident_only and not cold_only and lk not in HOT_RESIDENT_KEY_NAMES:
                     return (
                         False,
                         f"Weight-Resident Fast-Iteration Mode is active (avoiding >150s weight reload)! "
@@ -724,8 +751,9 @@ def verify_role_write_acl_and_hygiene(
                             {},
                         )
 
-    # 1B. Reject init-time-only edits (`__init__` / `load_weights`) when running weight-resident hot_code!
-    if edits and is_hot_only_req and not merged_launch_checks and not startup and not bare_direct_mode and not cold_only_runtime:
+    # Keep the source-only initialization boundary independent of how a
+    # candidate is loaded. cold_only_runtime is the older direct-mode bypass.
+    if edits and not merged_launch_checks and not startup and (cold_only or not (bare_direct_mode or cold_only_runtime)):
         init_only = True
         for ed in edits:
             sym = (ed.symbol_name or "").strip().lower()
@@ -737,9 +765,8 @@ def verify_role_write_acl_and_hygiene(
         if init_only:
             return (
                 False,
-                "CPU Hygiene Gate: Weight-resident `hot_code` swaps functions on an already-instantiated model; "
-                "editing `__init__` or `load_weights` has ZERO runtime effect (`0.00%` speedup). "
-                "Target runtime methods executed per step/batch (`forward*`, kernel dispatchers, `ScheduleBatch`, etc.)!",
+                "CPU Hygiene Gate: Source-only edits limited to `__init__` or `load_weights` are outside "
+                "the optimization scope. Target runtime methods executed per step or batch.",
                 {},
             )
 

@@ -18,6 +18,8 @@
 
 </div>
 
+**Branch `wangcai-coldstart`** · Every evaluated candidate starts fresh workers. On supported NVIDIA SGLang installations, the controller reuses compatible weights through an independent IPC daemon. The upstream results and architecture figures below describe the original system. See the [cold-start guide](docs/cold-start/feasibility.md) for this branch.
+
 ---
 
 ## 🔥 What's New
@@ -125,7 +127,7 @@ EOF
 
 #### Step 3: Start Autonomous Optimization (One Command)
 
-`--engine-src auto` (default, works offline/air-gapped) snapshots the pod's installed `sglang` / `vllm` / `vllm-ascend` package into an isolated git worktree under `./runs/<run-id>/engine` (**global `site-packages` is never modified**) and injects RedRSI-Serve's hot-swap hooks automatically:
+`--engine-src auto` (default, works offline/air-gapped) snapshots the pod's installed `sglang` / `vllm` / `vllm-ascend` package into an isolated git worktree under `./runs/<run-id>/engine` (**global `site-packages` is never modified**) and installs the worker observation adapter. Cold restart is automatic.
 
 ```bash
 ./redrsi-serve start \
@@ -133,7 +135,6 @@ EOF
   --engine-src auto \
   --engine-kind auto \
   --minimal-baseline \
-  --allow-cold-restart \
   --max-minutes 30 \
   --daemon
 ```
@@ -164,12 +165,7 @@ EOF
 ./redrsi-serve stop
 ```
 
-**What healthy output looks like (`tail -f runs/latest/daemon.log`):**
-```text
-[RedRSI-Serve] Baseline locked! 1069.6 tok/s (Full=44875ms, FastProbe=1412ms) | Roofline SOL=5980.0 tok/s
-[RedRSI-Serve ...] [Trial #1 ACCEPTED] role=schedule mode=hot_sched (18.1s) -> 1245.0 tok/s (+16.40%)
-[RedRSI-Serve ...] [Trial #2 ACCEPTED] role=kernel_attn mode=hot_code (22.9s) -> 1890.4 tok/s (+51.84%)
-```
+Check `runs/latest/shared_board.json` for `evaluation_mode=cold_only`. Each measured trial uses `apply_mode=structural_reload`. Check `latest_weight_cache.ready` first, then read `mode` to distinguish reuse (`hit`), a newly loaded daemon (`rebuilt`) and standalone loading (`full`).
 
 **Where artifacts are saved (`runs/latest/`):**
 

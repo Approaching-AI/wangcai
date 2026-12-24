@@ -3,7 +3,7 @@
 Provides a zero-dependency HTTP + JSON + Interactive HTML5 dashboard displaying:
 - Live Single-Node & Multi-Cluster Optimization Status
 - Adaptive Multi-Agent Workflow Pool Activity (Working vs. SJF Queued vs. GPU Evaluating vs. Idle)
-- Real-Time GPU / NPU Hardware Utilization, Verification Task Scheduler Queue, and Three-Tier Eval Latency
+- Real-Time GPU / NPU Hardware Utilization, Verification Task Scheduler Queue, and Candidate Evaluation
 - Strictly Monotonic Speedup Step-Curve SVG Chart & Lossless Fidelity Gate Ledger
 - Built-in Bilingual Switch (`EN` default, one-click toggle to `中文`) & Technical Report Reference Benchmarks
 
@@ -157,8 +157,8 @@ def _normalize_cluster_payload(meta: Dict[str, Any], raw: Dict[str, Any]) -> Dic
     if sol_pct <= 0 and sol_tps > 0 and best > 0:
         sol_pct = round(min(100.0, (best / sol_tps) * 100.0), 1)
 
-    sched = b.get("scheduler_telemetry") or b.get("gpu_scheduler") or {}
     gpu_lock = b.get("gpu_lock") or {}
+    sched = gpu_lock.get("scheduler") or b.get("scheduler_telemetry") or b.get("gpu_scheduler") or {}
     fetched_ts = float(raw.get("fetched_ts") or time.time())
     wall_sec = float(b.get("wall_sec") or 0.0)
     started_ts = float(b.get("started_ts") or b.get("created_ts") or (fetched_ts - wall_sec if wall_sec > 0 else 0.0))
@@ -279,14 +279,24 @@ def _normalize_cluster_payload(meta: Dict[str, Any], raw: Dict[str, Any]) -> Dic
                 "label": f"#{a.get('seq_id')} {a.get('role')} (+{a.get('speedup_pct')}%)",
             })
 
-    hot_evals = [
-        float(x.get("gpu_eval_sec") or 0.0)
-        for x in (list(acc_list) + list(rej_list))
-        if str(x.get("apply_mode") or "") in ("hot_fast", "hot_graph", "hot_sched", "hot_code", "hot_cuda_cpp", "probe_reject", "golden_reject")
-        and float(x.get("gpu_eval_sec") or 0.0) > 0
-    ]
-    hot_evals.sort()
-    median_hot_s = round(hot_evals[len(hot_evals) // 2], 2) if hot_evals else None
+    cold_only = b.get("evaluation_mode") == "cold_only"
+    if cold_only:
+        evaluation = {key: b.get(key) for key in (
+            "evaluation_mode", "latest_weight_cache", "golden_reached_count",
+            "full_benchmark_count", "execution_failure_count",
+        )}
+        evaluation["recent_failures"] = [
+            {"seq_id": row.get("seq_id"), "reason": str(row.get("reject_reason") or "")[:130]}
+            for row in (b.get("execution_failures_recent") or [])[-3:]
+        ]
+    else:
+        hot_evals = sorted(
+            float(x.get("gpu_eval_sec") or 0.0)
+            for x in (list(acc_list) + list(rej_list))
+            if str(x.get("apply_mode") or "") in ("hot_fast", "hot_graph", "hot_sched", "hot_code", "hot_cuda_cpp", "probe_reject", "golden_reject")
+            and float(x.get("gpu_eval_sec") or 0.0) > 0
+        )
+        evaluation = {"median_hot_eval_s": round(hot_evals[len(hot_evals) // 2], 2) if hot_evals else None}
 
     return {
         "id": meta.get("id", ""),
@@ -306,8 +316,8 @@ def _normalize_cluster_payload(meta: Dict[str, Any], raw: Dict[str, Any]) -> Dic
         "sol_tok_s": round(sol_tps, 1),
         "sol_pct": sol_pct,
         "accepted_count": len(acc_list),
-        "rejected_count": len(rej_list),
-        "median_hot_eval_s": median_hot_s,
+        "rejected_count": int(b.get("rejected_count") or len(rej_list)),
+        **evaluation,
         "sched_busy_pct": sched_busy_pct,
         "no_ready_sec": round(no_ready_s, 1),
         "ready_q_depth": int(gpu_lock.get("ready_queue_depth") if gpu_lock.get("ready_queue_depth") is not None else len(sched.get("ready") or [])),
@@ -325,7 +335,7 @@ def _normalize_cluster_payload(meta: Dict[str, Any], raw: Dict[str, Any]) -> Dic
         "workflow_evolution": {
             "generation": int(ev.get("generation") or 1),
             "mode": str(ev.get("default_mode") or "adaptive"),
-            "dead_symbols_count": len(ev.get("dead_symbols") or []),
+            **({} if cold_only else {"dead_symbols_count": len(ev.get("dead_symbols") or [])}),
             "fleet_events": (b.get("fleet_events") or ev.get("fleet_events") or [])[-6:],
         },
         "trajectory": traj,

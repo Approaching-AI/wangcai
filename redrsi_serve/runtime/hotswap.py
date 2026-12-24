@@ -1,4 +1,4 @@
-"""Multi-Tier In-Place Hot-Swap Routing and Transactional Commit/Rollback Engine."""
+"""Transactional candidate evaluation with fresh workers and a legacy hot-mode adapter."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     introspect_model_and_engine,
 )
+from redrsi_serve.cold_runtime import activate_extensions, effective_updates, extension_key, merge_launch, resolve_cold
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -68,21 +69,24 @@ from redrsi_serve.runtime.hardware import (
     detect_accelerator_profile,
     detect_engine_kind,
     prefer_runtime_cuda_evidence,
+    stage_launch,
 )
 from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
 
 
 class EngineHotSwapMixin:
-    """Routes validated edits across Tier-1/2/3 hot-updates and enforces monotonic git transactions."""
+    """Apply, verify and either commit a candidate or restore the last accepted version."""
 
 
     def _has_hot_code_channel(self) -> bool:
-        if getattr(self, "disable_hot_runtime", False):
+        if getattr(self, "cold_only", False) or getattr(self, "disable_hot_runtime", False):
             return False
         return bool(getattr(self, "_hook_supported", False) or (getattr(self, "engine_kind", "") == "vllm" and getattr(self, "_vllm_control_enabled", False)))
 
     def _send_hook_cmd(self, cmd: Dict[str, Any], timeout: float = 120.0) -> Tuple[bool, Dict[str, Any]]:
+        if getattr(self, "cold_only", False) and cmd.get("action") not in ("ping", "operator_probe"):
+            raise RuntimeError("Only observation commands are available on cold workers")
         if getattr(self, "engine_kind", "") == "vllm" and getattr(self, "_vllm_control_enabled", False):
             act = str(cmd.get("action") or "")
             resp = self._vllm_control(act, timeout=min(timeout, 65.0), **{k: v for k, v in cmd.items() if k != "action"})
@@ -214,7 +218,7 @@ class EngineHotSwapMixin:
         return True
 
     def requires_structural_reload(self, req: PatchRequest, candidate_sources: Optional[Dict[str, str]] = None) -> bool:
-        if not self._has_hot_code_channel():
+        if getattr(self, "cold_only", False) or not self._has_hot_code_channel():
             return True
         if getattr(req, "resolved_eval_tier", "") == TIER_COLD_RESTART:
             return True
@@ -229,6 +233,12 @@ class EngineHotSwapMixin:
         return cls_res.tier == TIER_COLD_RESTART
 
     def refresh_accepted_runtime_launch(self) -> None:
+        if getattr(self, "cold_only", False):
+            # A missed observation must never carry the previous generation's
+            # effective defaults into the next candidate's no-op check.
+            self.accepted_runtime_launch = {}
+            self.accepted_runtime_capabilities = {"hot_update": False}
+            self.resident_buffer_rows = {}
         if getattr(self, "disable_hot_runtime", False):
             self.accepted_runtime_launch = {"single": dict(self.launch_cfg)}
             self.accepted_runtime_capabilities = {"hot_update": False}
@@ -239,7 +249,7 @@ class EngineHotSwapMixin:
             loaded={item['class']:item for worker in workers for item in worker.get('loaded_module_types',[])}
             self.accepted_runtime_capabilities={
                 'workers':[{k:v for k,v in worker.items() if k!='loaded_module_types'} for worker in workers],
-                'loaded_module_types':list(loaded.values()),'hot_update':True}
+                'loaded_module_types':list(loaded.values()),'hot_update':not getattr(self, 'cold_only', False)}
             prefer_runtime_cuda_evidence(self.accelerator_profile,[w['cuda_runtime_device'] for w in workers if w.get('cuda_runtime_device')])
             return
         if not self._hook_supported:
@@ -249,12 +259,36 @@ class EngineHotSwapMixin:
             self.accepted_runtime_launch = info.get("resolved_launch_by_stage") or {"single": info.get("resolved_launch") or {}}
             self.accepted_runtime_capabilities = info.get("execution_capabilities_by_stage") or {
                 "single":info.get("execution_capabilities") or {}}
+            if getattr(self, "cold_only", False):
+                self.accepted_runtime_capabilities["hot_update"] = False
             prefer_runtime_cuda_evidence(self.accelerator_profile,[d for stage in self.accepted_runtime_capabilities.values()
                 if isinstance(stage,dict) for d in stage.get('cuda_runtime_devices',[])])
             self.resident_buffer_rows = info.get("resident_buffer_rows") or {}
 
     def is_effective_noop(self, req: PatchRequest) -> bool:
-        if req.all_edits() or req.env_updates or req.cuda_extension:
+        if req.all_edits() or req.cuda_extension:
+            return False
+        if getattr(self, "cold_only", False):
+            if merge_launch(self.env_overrides, req.env_updates) != self.env_overrides:
+                return False
+            proposal = effective_updates(self, req)
+            base = merge_launch(self.launch_cfg, proposal.launch_updates)
+            stages = ("prefill", "decode") if self.decode_host else ("single",)
+            for stage in stages:
+                previous = getattr(self, stage + "_overrides", {})
+                updates = getattr(proposal, stage + "_launch_updates", {})
+                before, after = self.launch_cfg, base
+                if self.decode_host:
+                    before = stage_launch(self.launch_cfg, previous, stage)
+                    after = stage_launch(base, merge_launch(previous, updates), stage)
+                resolved = self.accepted_runtime_launch.get(stage) or {}
+                for key in before.keys() | after.keys():
+                    if before.get(key) != after.get(key) and (
+                        key not in after or key not in resolved or after[key] != resolved[key]
+                    ):
+                        return False
+            return True
+        if req.env_updates:
             return False
         checks = []
         stages = self.accepted_runtime_launch
@@ -280,11 +314,27 @@ class EngineHotSwapMixin:
         self._phase_name = ""
         self._phase_times = {}
         self._eval_phase("prepare")
+        cold = getattr(self, "cold_only", False)
+        rollback_errors = []
+        if cold:
+            self.last_weight_cache_event = {}
+            resolve_cold(req)
         try:
-            result = self._apply_verify_and_commit_or_revert(req, candidate_sources, current_best_ms, min_gain_pct)
+            result = self._apply_verify_and_commit_or_revert(
+                req, candidate_sources, current_best_ms, min_gain_pct, rollback_errors)
         finally:
             self._eval_phase("")
         telemetry = result.setdefault("eval_telemetry", {})
+        if cold:
+            if self.last_weight_cache_event:
+                telemetry["weight_cache"] = dict(self.last_weight_cache_event)
+            for key in ("rebound_symbols", "rebound_call_counts", "eager_probe_call_counts",
+                        "dead_code_warning", "graph_stages_recaptured", "mem_allocated_gb"):
+                telemetry.pop(key, None)
+        if rollback_errors:
+            self._server_dirty = True
+            telemetry["rollback_error"] = " | ".join(rollback_errors)
+            telemetry["execution_failure"] = True
         telemetry["declared_eval_tier"] = getattr(req, "declared_eval_tier", "") or ""
         telemetry["resolved_eval_tier"] = getattr(req, "resolved_eval_tier", "") or ""
         telemetry["phases_sec"] = {k: round(v, 4) for k, v in self._phase_times.items()}
@@ -298,9 +348,15 @@ class EngineHotSwapMixin:
         candidate_sources: Optional[Dict[str, str]],
         current_best_ms: float,
         min_gain_pct: float = 0.35,
+        rollback_errors: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Transactional numerical screening and matched full-workload confirmation."""
         t0 = time.monotonic()
+        cold = getattr(self, "cold_only", False)
+        if rollback_errors is None:
+            rollback_errors = []
+        original_build_dir = getattr(self, "csrc_build_dir", None)
+        original_extensions = dict(getattr(self, "_active_extensions", {}))
         sources_map: Dict[str, str] = dict(candidate_sources or {})
         orig_launch = dict(self.launch_cfg)
         orig_env = dict(self.env_overrides)
@@ -309,6 +365,9 @@ class EngineHotSwapMixin:
         orig_files_bytes: Dict[pathlib.Path, bytes] = {}
         for rel_p in sources_map:
             fp = (self.engine_dir / rel_p).resolve()
+            if cold and (fp != self.engine_dir.resolve() / rel_p or not fp.is_relative_to(self.engine_dir.resolve())
+                         or not fp.is_file() or ".git" in fp.relative_to(self.engine_dir.resolve()).parts):
+                raise ValueError(f"Expected an existing source file inside the engine checkout: {rel_p}")
             if fp.is_file():
                 orig_files_bytes[fp] = fp.read_bytes()
         metadata_paths = [self.engine_dir/name for name in
@@ -325,8 +384,8 @@ class EngineHotSwapMixin:
             | set(getattr(req, "decode_launch_updates", None) or {})
         )
         env_upd = dict(getattr(req, "env_updates", None) or {})
-        needs_structural_restart = self.requires_structural_reload(req, candidate_sources=sources_map)
-        needs_sched_graph_recapture = (
+        needs_structural_restart = cold or self.requires_structural_reload(req, candidate_sources=sources_map)
+        needs_sched_graph_recapture = not needs_structural_restart and (
             self._needs_decode_graph_recapture(req, candidate_sources=sources_map)
             if not sources_map
             else any(k in HOT_GRAPH_SCHED_KEYS for k in all_launch_keys)
@@ -341,40 +400,65 @@ class EngineHotSwapMixin:
         else:
             apply_mode = "hot_sched"
 
+        @contextlib.contextmanager
+        def restore_step(label):
+            try:
+                yield
+            except Exception as error:
+                rollback_errors.append(f"{label}: {type(error).__name__}: {str(error)[:200]}")
+
         def _rollback_all(mark_server_dirty: bool = False, revert_hook: bool = True) -> None:
-            self._eval_phase("rollback")
+            with restore_step("publish rollback"):
+                self._eval_phase("rollback")
+            if cold:
+                # Never leave a rejected worker behind for diagnostics or --keep-server-alive.
+                self._server_dirty = True
+                with restore_step("stop candidate"):
+                    self.stop_server(keep_weight_cache=True)
+                self.csrc_build_dir = original_build_dir
+                self._active_extensions = original_extensions
+                self._ipc_has_native_extension = bool(original_extensions)
+            self.launch_cfg = orig_launch
+            self.env_overrides = orig_env
+            self.prefill_overrides = orig_p_over
+            self.decode_overrides = orig_d_over
             if committed_candidate:
-                # Preserve the failed candidate for audit without promoting it
-                # on the accepted branch. CAS protects an externally moved HEAD.
-                ref='refs/orsi/rejected/'+re.sub(r'[^A-Za-z0-9_-]','_',req.req_id)
-                subprocess.run(['git','update-ref',ref,committed_candidate],cwd=self.engine_dir,check=True,capture_output=True)
-                subprocess.run(['git','update-ref','HEAD',previous_commit,committed_candidate],
-                               cwd=self.engine_dir,check=True,capture_output=True)
-                owned_paths=sorted(set(sources_map)|{p.name for p in metadata_paths})
-                subprocess.run(['git','reset','HEAD','--',*owned_paths],cwd=self.engine_dir,check=True,capture_output=True)
-            for fp, raw_b in orig_files_bytes.items():
-                fp.write_bytes(raw_b)
-            for fp, raw_b in metadata_before.items():
-                if raw_b is None:
-                    fp.unlink(missing_ok=True)
-                else:
-                    fp.write_bytes(raw_b)
+                with restore_step("Git rollback"):
+                    ref = 'refs/orsi/rejected/' + re.sub(r'[^A-Za-z0-9_-]', '_', req.req_id)
+                    subprocess.run(['git','update-ref',ref,committed_candidate],cwd=self.engine_dir,check=True,capture_output=True)
+                    subprocess.run(['git','update-ref','HEAD',previous_commit,committed_candidate],
+                                   cwd=self.engine_dir,check=True,capture_output=True)
+                    owned_paths = sorted(set(sources_map) | {p.name for p in metadata_paths})
+                    subprocess.run(['git','reset','HEAD','--',*owned_paths],cwd=self.engine_dir,check=True,capture_output=True)
+            for fp, raw_b in {**orig_files_bytes, **metadata_before}.items():
+                with restore_step(fp.name):
+                    if cold and (fp.is_symlink() or not fp.resolve().is_relative_to(self.engine_dir.resolve())):
+                        raise RuntimeError("Engine file changed ownership")
+                    if raw_b is None:
+                        fp.unlink(missing_ok=True)
+                    else:
+                        fp.write_bytes(raw_b)
             if (self.decode_host or self.peer_hosts) and sources_map:
-                with contextlib.suppress(Exception):
-                    self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map.keys()))
-            self.launch_cfg = dict(orig_launch)
-            self.env_overrides = dict(orig_env)
-            self.prefill_overrides = dict(orig_p_over)
-            self.decode_overrides = dict(orig_d_over)
+                with restore_step("restore peer files"):
+                    self._sync_rel_paths_to_all_peers(self.engine_dir, list(sources_map))
             if mark_server_dirty:
                 self._server_dirty = True
-            elif revert_hook and self._has_hot_code_channel():
+            elif not cold and revert_hook and self._has_hot_code_channel():
                 ok_rev, _ = self._send_hook_cmd({"action": "revert"}, timeout=120.0)
                 if not ok_rev:
                     self._server_dirty = True
 
         prior_recovery_sec = 0.0
         try:
+            if cold:
+                req = effective_updates(self, req)
+                if not self._server_dirty:
+                    self._eval_phase("stop_previous_generation")
+                    self._server_dirty = True
+                    self.stop_server(keep_weight_cache=True)
+                if req.cuda_extension is not None:
+                    ext = req.cuda_extension
+                    activate_extensions(self, {**original_extensions, ext.ext_name: extension_key(ext)})
             self._eval_phase("apply_files_and_unit_test")
 
             for rel_p, new_src in sources_map.items():
@@ -428,21 +512,9 @@ class EngineHotSwapMixin:
                 prior_recovery_sec = round(time.monotonic() - rec_t0, 2)
                 t0 = time.monotonic()  # Do not charge previous crash recovery onto current candidate!
 
-            for lk, lv in (req.launch_updates or {}).items():
-                if lv is None:
-                    self.launch_cfg.pop(lk, None)
-                else:
-                    self.launch_cfg[lk] = lv
-            for lk, lv in (getattr(req, "prefill_launch_updates", None) or {}).items():
-                if lv is None:
-                    self.prefill_overrides.pop(lk, None)
-                else:
-                    self.prefill_overrides[lk] = lv
-            for lk, lv in (getattr(req, "decode_launch_updates", None) or {}).items():
-                if lv is None:
-                    self.decode_overrides.pop(lk, None)
-                else:
-                    self.decode_overrides[lk] = lv
+            self.launch_cfg = merge_launch(orig_launch, req.launch_updates or {})
+            self.prefill_overrides = merge_launch(orig_p_over, req.prefill_launch_updates or {})
+            self.decode_overrides = merge_launch(orig_d_over, req.decode_launch_updates or {})
             for ek, ev in env_upd.items():
                 if ev is None:
                     self.env_overrides.pop(str(ek), None)
@@ -539,9 +611,12 @@ class EngineHotSwapMixin:
                     "byte_exact_passed": False,
                     "gpu_eval_sec": round(time.monotonic() - t0, 2),
                     "reject_reason": f"Lossless accuracy gate failed: {acc_reason}",
-                    "eval_telemetry": {"accuracy_check": acc_reason, "rebound_symbols": rebound_syms},
+                    "eval_telemetry": {"accuracy_check": acc_reason, "rebound_symbols": rebound_syms,
+                                       "execution_failure": bool(cold and any(marker in acc_reason for marker in (
+                                           "HTTP error:", "HTTP failure:", "candidate logprobs are unavailable")))},
                 }
 
+            count_rebound = not cold and bool(sources_map) and self._has_hot_code_channel()
             # Step 3B: Untimed JIT Warmup (<1s) whenever source/C++ code was swapped so Triton/CuTe/Inductor
             #          PTX->SASS compilation is NEVER charged against the 2.5s FastProbe window!
             self._eval_phase("untimed_warmup")
@@ -554,7 +629,7 @@ class EngineHotSwapMixin:
                     max_tokens_override=8,
                 )
                 jit_warmup_ms = round((time.perf_counter() - tw) * 1000.0, 1)
-                if self._has_hot_code_channel():
+                if count_rebound:
                     with contextlib.suppress(Exception):
                         self._send_hook_cmd({"action": "reset_stats"}, timeout=8.0)
 
@@ -564,7 +639,7 @@ class EngineHotSwapMixin:
             # performance-gated runs (Gate 4C Matched-Wave and Step 5 Full Benchmark) incur zero counter overhead.
             self._eval_phase("fast_probe")
             probe_res = self._run_probe_once()
-            if self._has_hot_code_channel() and sources_map:
+            if count_rebound:
                 ok_stats, stats_info = self._send_hook_cmd({"action": "freeze_stats"}, timeout=8.0)
                 if not ok_stats:
                     raise RuntimeError(f"Cannot detach diagnostic counters before measurement: {stats_info}")
@@ -573,7 +648,7 @@ class EngineHotSwapMixin:
                 call_counts: Dict[str, int] = {}
                 eager_counts: Dict[str, int] = {}
                 mem_gb = 0.0
-                if self._has_hot_code_channel() and sources_map:
+                if count_rebound:
                     with contextlib.suppress(Exception):
                         _, st_info = self._send_hook_cmd({"action": "get_stats"}, timeout=8.0)
                         call_counts = dict(st_info.get("call_counts") or {})
@@ -602,6 +677,14 @@ class EngineHotSwapMixin:
                     ),
                     "mem_allocated_gb": mem_gb,
                 }
+                if cold:
+                    sample = full_res or wave_res or probe_res
+                    errors = (sample.get("client_telemetry") or {}).get("error_types") or {}
+                    if errors and sample["error_rate"] > 0:
+                        tel["error_types"] = errors
+                        if set(errors) <= {"ConnectionRefusedError", "ConnectionResetError", "BrokenPipeError",
+                                          "TimeoutError", "IncompleteReadError", "ConnectionAbortedError"}:
+                            tel["execution_failure"] = True
                 if full_res is not None:
                     tel.update({
                         "full_ms": full_res["latency_ms"],
@@ -613,6 +696,7 @@ class EngineHotSwapMixin:
                     })
                 return tel
 
+            wave_res: Optional[Dict[str, float]] = None
             if probe_res["error_rate"] > float(self.slo_contract["max_error_rate"]):
                 tel = _gather_eval_telemetry()
                 _rollback_all(mark_server_dirty=needs_structural_restart)
@@ -627,7 +711,7 @@ class EngineHotSwapMixin:
                 }
 
             # Gate 4B: Instant Dead-Branch Reject (<4s) if ALL rebound symbols executed 0 times!
-            if sources_map and self._has_hot_code_channel():
+            if count_rebound:
                 pre_tel = _gather_eval_telemetry()
                 if pre_tel.get("dead_code_warning"):
                     _rollback_all(mark_server_dirty=needs_structural_restart)
@@ -642,7 +726,6 @@ class EngineHotSwapMixin:
                     }
 
             # Gate 4C: Matched-Wave Rung-1 Screen (~3-8s) BEFORE expensive cold-restart full_workload_warmup!
-            wave_res: Optional[Dict[str, float]] = None
             best_wave = float(getattr(self, "best_wave_ms", 0.0) or 0.0)
             bypass_wave_gate = any(
                 k in all_launch_keys
@@ -654,7 +737,7 @@ class EngineHotSwapMixin:
                 )
             )
             if (
-                not getattr(self, "disable_hot_runtime", False)
+                (cold or not getattr(self, "disable_hot_runtime", False))
                 and best_wave > 0
                 and best_wave < current_best_ms * 0.85
                 and not bypass_wave_gate
@@ -725,14 +808,15 @@ class EngineHotSwapMixin:
                     "reject_reason": f"SLO violation: error_rate={s1['error_rate']} > 0",
                     "eval_telemetry": tel,
                 }
+            if cold:
+                require_complete_measurement(s1, "candidate benchmark")
             cand_ms = s1["latency_ms"]
             cand_tok_s = s1["output_tok_s"]
             threshold_ms = current_best_ms / (1.0 + min_gain_pct / 100.0)
 
             if cand_ms <= threshold_ms:
                 self._eval_phase("commit")
-                # Do not clear the resident rollback stack until the candidate
-                # has a real, checked, reproducible source/config commit.
+                # Publish the win only after the reproducible source/config commit.
                 commit_sha = self._git_commit_accepted(req, cand_tok_s)
                 if commit_sha != previous_commit:
                     committed_candidate = commit_sha
@@ -778,6 +862,7 @@ class EngineHotSwapMixin:
             }
 
         except Exception as exc:
+            failed_phase = self._phase_name
             server_alive = False
             if not needs_structural_restart:
                 with contextlib.suppress(Exception):
@@ -793,6 +878,9 @@ class EngineHotSwapMixin:
             except Exception as rollback_exc:
                 self._server_dirty = True
                 rollback_error = f'{type(rollback_exc).__name__}: {rollback_exc}'
+            diagnostics = {}
+            with contextlib.suppress(Exception):
+                diagnostics = self.failure_diagnostics()
             return {
                 "accepted": False,
                 "apply_mode": apply_mode,
@@ -800,7 +888,8 @@ class EngineHotSwapMixin:
                 "byte_exact_passed": False,
                 "gpu_eval_sec": round(time.monotonic() - t0, 2),
                 "reject_reason": f"Runtime exception ({'rollback incomplete' if rollback_error else 'rolled back'}): {str(exc)[:180]}",
-                "eval_telemetry": {"diagnostics": self.failure_diagnostics(), "rollback_error":rollback_error,
+                "eval_telemetry": {"diagnostics": diagnostics, "rollback_error":rollback_error,
+                                   "execution_failure": cold, "failed_phase": failed_phase,
                                    "recovery_required":self._server_dirty},
             }
 
@@ -822,7 +911,8 @@ class EngineHotSwapMixin:
             # leaves a stale accepted file that re-enables it on cold replay.
             stage_snap.write_text(
                 json.dumps(
-                    {"prefill": self.prefill_overrides, "decode": self.decode_overrides, "env": self.env_overrides},
+                    {"prefill": self.prefill_overrides, "decode": self.decode_overrides, "env": self.env_overrides,
+                     **({"extensions": self._active_extensions} if getattr(self, "_active_extensions", {}) else {})},
                     ensure_ascii=False,
                     indent=2,
                 )

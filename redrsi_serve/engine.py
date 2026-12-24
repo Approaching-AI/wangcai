@@ -54,7 +54,7 @@ class ResidentSGLangEngine(
     EngineHotSwapMixin,
     EngineProfilingMixin,
 ):
-    """Manages clean engine git repo(s), single-node or 1P1D/multi-node weight-resident workers, and Sub-20s FastProbe evaluation."""
+    """Evaluate each candidate on fresh workers with optional shared SGLang weights."""
 
     peer_hosts: List[str] = []
     decode_host: str = ""
@@ -103,7 +103,9 @@ class ResidentSGLangEngine(
         self.reference_pack = reference_pack
         self.reference_pack_sha256 = ""
         self.strict_measurement = strict_measurement
-        self.resident_prefill_capacity = max(0, int(resident_prefill_capacity))
+        # Worker observation and IPC remain available independently of hot mutation.
+        self.cold_only = True
+        self.resident_prefill_capacity = 0
         self.profile_python_stacks = profile_python_stacks
         self.workload_mode = "offline" if str(workload_mode).strip().lower() == "offline" else "online"
         self.minimal_baseline = bool(minimal_baseline)
@@ -125,6 +127,9 @@ class ResidentSGLangEngine(
         self.engine_dir = self.run_dir / "engine"
         self.hook_dir = self.run_dir / "hook_site"
         self.csrc_build_dir = self.run_dir / "csrc_ext"
+        self._active_extensions: Dict[str, str] = {}
+        self._ipc_has_native_extension = False
+        self.last_weight_cache_event: Dict[str, Any] = {}
         self.proc: Optional[subprocess.Popen[Any]] = None
         self.router_proc: Optional[subprocess.Popen[Any]] = None
         self._weight_cache_procs: List[subprocess.Popen[Any]] = []
@@ -208,7 +213,7 @@ class ResidentSGLangEngine(
         self.baseline_startup_sec: float = 0.0
         self.disable_hot_runtime: bool = bool(disable_hot_runtime)
         self.skip_runtime_profiling: bool = bool(skip_runtime_profiling)
-        self.weight_resident_only: bool = False if self.disable_hot_runtime else bool(weight_resident_only)
+        self.weight_resident_only = False
 
         self.golden_acc_inputs: List[Tuple[List[int], int]] = []
         self.golden_acc_tokens: List[List[int]] = []

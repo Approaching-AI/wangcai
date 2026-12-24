@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.board import (
+    CPU_REJECTION_MODES,
     HOT_RESIDENT_KEY_NAMES,
     AttemptRecord,
     PatchRequest,
@@ -21,6 +22,7 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     verify_role_write_acl_and_hygiene,
 )
+from redrsi_serve.cold_runtime import resolve_cold
 from redrsi_serve.engine import ResidentSGLangEngine
 
 
@@ -60,6 +62,7 @@ class CentralGPUScheduler:
     ) -> None:
         self.engine = engine
         self.board = board
+        self.cold_only = getattr(engine, "cold_only", False) is True or getattr(board, "cold_only", False) is True
         self.min_gain_pct = min_gain_pct
         self.evolver = evolver
         self.team_mgr_ref: Optional[Any] = None
@@ -94,21 +97,42 @@ class CentralGPUScheduler:
         self._no_ready_total_sec = 0.0
         self.engine.eval_phase_callback = self._publish_eval_phase
 
+    def accepted_workspace(self, commit: str):
+        """Source tree and launch overrides for CPU investigation and validation."""
+        if self.cold_only:
+            return self._native_preflight.accepted_workspace(commit)
+        return self.engine.engine_dir, {"env": dict(getattr(self.engine, "env_overrides", None) or {})}
+
     def _publish_eval_phase(self, phase):
         item = self._active_item
         if item is not None and phase:
             self.board.set_gpu_lock_state(True, holder=item.req.agent_id, stage=phase,
                 target_scope=item.req.target_scope, ready_queue_depth=self._ready_q.qsize())
 
-    @staticmethod
-    def _cost_key(item):
-        return 'operator_probe' if item.kind == 'operator_probe' else ('cold' if item.priority == 2 else 'code' if item.priority == 1 else 'schedule')
+    def _cost_key(self, item):
+        if item.kind == "operator_probe":
+            return "operator_probe"
+        if self.cold_only or item.priority == 2:
+            return "cold"
+        return "code" if item.priority == 1 else "schedule"
 
     def _estimated_seconds(self, item):
         key = self._cost_key(item)
         default = {'operator_probe': 1.0, 'schedule': 15.0, 'code': 25.0,
                    'cold': max(60.0, float(getattr(self.engine, 'baseline_startup_sec', 120) or 120)) + 30.0}
         return self._service_costs.get(key, default[key])
+
+    def _dispatch_key(self, item: _QueuedItem, now: float) -> Tuple[int, float, int]:
+        """Order the displayed queue and actual GPU dispatch identically."""
+        legacy_reload = not self.cold_only and item.priority == 2
+        if now - item.queued_at >= 60.0 and (not legacy_reload or self._hot_evals_since_cold >= 3):
+            return (0, 0.0, item.seq)
+        if legacy_reload:
+            cost = 0.0 if getattr(self.engine, "_server_dirty", False) else self._estimated_seconds(item)
+            return (2, cost, item.seq)
+        # In cold mode, all ordinary candidates have the same estimated cost.
+        # An inexpensive diagnostic probe may precede them for up to a minute.
+        return (1, self._estimated_seconds(item), item.seq)
 
     def _event(self, event, item=None, **extra):
         if self._stop_ev.is_set():
@@ -137,7 +161,7 @@ class CentralGPUScheduler:
                  'ready': [{'req_id': x.req.req_id, 'agent_id': x.req.agent_id, 'kind': x.kind,
                             'class': self._cost_key(x), 'wait_sec': round(now-x.queued_at, 3),
                             'estimated_service_sec': round(self._estimated_seconds(x), 3)}
-                           for x in sorted(items)],
+                           for x in sorted(items, key=lambda item: self._dispatch_key(item, now))],
                  'pending_requests': pending, 'observed_service_sec': dict(self._service_costs),
                  'cpu_prechecks_pending': max(0, pending-len(items)-int(active)),
                  'no_ready_streak_sec': round(idle_sec, 3),
@@ -169,15 +193,17 @@ class CentralGPUScheduler:
         now = time.monotonic()
         if not pending or self._stop_ev.is_set() or now < self._profile_retry_after:
             return
-        if self._last_profile_finished is not None and now-self._last_profile_finished < self.profile_min_interval_sec:
-            return
-        with self._ready_q.mutex:
-            has_hot_waiting = any(not x.fut.done() and x.priority < 2 for x in self._ready_q.queue)
-        if has_hot_waiting:
-            return
-        if now-pending['since'] < self.profile_max_age_sec:
-            if not self._ready_q.empty() or now-self._last_dispatch_finished < self.profile_idle_grace_sec:
+        # Profile a newly accepted worker before the next candidate replaces it.
+        # Keep the retry backoff above even if a new profile failed.
+        if not self.cold_only:
+            if self._last_profile_finished is not None and now-self._last_profile_finished < self.profile_min_interval_sec:
                 return
+            with self._ready_q.mutex:
+                if any(not x.fut.done() and x.priority < 2 for x in self._ready_q.queue):
+                    return
+            if now-pending['since'] < self.profile_max_age_sec:
+                if not self._ready_q.empty() or now-self._last_dispatch_finished < self.profile_idle_grace_sec:
+                    return
         # This runs only in the GPU consumer, never alongside validation. Several
         # accepted candidates share one fresh profile of the latest accepted head.
         with self._gpu_mutex:
@@ -225,6 +251,13 @@ class CentralGPUScheduler:
     def start(self) -> None:
         self._gpu_thread.start()
 
+    def _scheduler_error_record(self, req, exc):
+        return self.board.record_attempt(
+            req, accepted=False, apply_mode="runtime_error",
+            reject_reason=f"Scheduler error: {exc}",
+            eval_telemetry={"execution_failure": True} if self.cold_only else {},
+        )
+
     def _supervise_gpu_consumer(self):
         failures = 0
         while not self._stop_ev.is_set():
@@ -238,7 +271,13 @@ class CentralGPUScheduler:
                 self._scheduler_error = f'{type(exc).__name__}: {exc}'
                 item = self._active_item
                 if item is not None and not item.fut.done():
-                    item.fut.set_exception(RuntimeError('GPU dispatcher recovered after: '+self._scheduler_error))
+                    if self.cold_only and item.kind == "candidate":
+                        try:
+                            item.fut.set_result(self._scheduler_error_record(item.req, exc))
+                        except Exception as record_error:
+                            item.fut.set_exception(record_error)
+                    else:
+                        item.fut.set_exception(RuntimeError('GPU dispatcher recovered after: '+self._scheduler_error))
                 self.engine._server_dirty = True
                 self._event('dispatcher_recovery', item, error=self._scheduler_error, failures=failures)
                 self._stop_ev.wait(min(30.0, 2.0**min(failures-1, 5)))
@@ -263,6 +302,8 @@ class CentralGPUScheduler:
 
     def submit(self, req: PatchRequest) -> concurrent.futures.Future[AttemptRecord]:
         fut: concurrent.futures.Future[AttemptRecord] = concurrent.futures.Future()
+        if self.cold_only:
+            resolve_cold(req)
         fp = req.normalized_fingerprint()
         with self._seq_lock:
             if self._stop_ev.is_set():
@@ -287,7 +328,14 @@ class CentralGPUScheduler:
             except Exception as exc:
                 # Always settle the caller's future, including compiler/precheck crashes.
                 if not fut.done():
-                    fut.set_exception(exc)
+                    if self.cold_only:
+                        try:
+                            fut.set_result(self._scheduler_error_record(req, exc))
+                        except Exception as record_error:
+                            if not fut.done():
+                                fut.set_exception(record_error)
+                    else:
+                        fut.set_exception(exc)
         try:
             self._cpu_pool.submit(validate)
         except Exception as exc:
@@ -313,10 +361,10 @@ class CentralGPUScheduler:
                 future.set_exception(RuntimeError('GPU queue capacity reached; wait for pending results'));return future
             self._pending_futures[key]=future;self._seq+=1
             item=_QueuedItem(0,self._seq,req,future,kind='operator_probe',probe_spec=spec)
+            self._ready_q.put(item)
         def release(_future):
             with self._seq_lock:self._pending_futures.pop(key,None)
         future.add_done_callback(release)
-        self._ready_q.put(item)
         self._event('enqueued', item)
         self._publish_queue()
         self.board.update_agent_status(agent_id,role,'queued_operator_probe',req.hypothesis,req.target_scope)
@@ -356,80 +404,21 @@ class CentralGPUScheduler:
         items_all = items
         items = [x for x in items_all if not x.fut.done()]
         dropped_cold = sum(1 for x in items_all if x.fut.done() and x.priority == 2)
-        if dropped_cold:
+        if dropped_cold and not self.cold_only:
             with self._seq_lock:
                 self._cold_in_flight = max(0, self._cold_in_flight - dropped_cold)
         if not items:
             raise queue.Empty
         now = time.monotonic()
-        # Strict Fast-First SJF: Weight-resident hot work (<35s, priority < 2) ALWAYS runs ahead of
-        # multi-minute cold restarts (priority == 2) unless a cold item has waited > max(900s, 3x cold cost).
-        hot_items = [x for x in items if x.priority < 2]
-        cold_items = [x for x in items if x.priority == 2]
-        aged_hot = [x for x in hot_items if now - x.queued_at >= 60.0]
-        aged_cold = [x for x in cold_items if now - x.queued_at >= 60.0 and self._hot_evals_since_cold >= 3]
-        aged = aged_hot + aged_cold
-        if aged:
-            chosen = min(aged, key=lambda x: x.seq)
-        elif hot_items:
-            chosen = min(hot_items, key=lambda x: (self._estimated_seconds(x), x.seq))
-        elif getattr(self.engine, "_server_dirty", False) and cold_items:
-            chosen = min(cold_items, key=lambda x: x.seq)
-        else:
-            chosen = min(items, key=lambda x: (self._estimated_seconds(x), x.seq))
+        chosen = min(items, key=lambda item: self._dispatch_key(item, now))
         for item in items:
             if item is not chosen:
                 self._ready_q.put(item)
         return chosen
 
-    def _validate_on_cpu_and_enqueue(
-        self,
-        req: PatchRequest,
-        fut: concurrent.futures.Future[AttemptRecord],
-    ) -> None:
-        cpu_started = time.monotonic()
-        if fut.cancelled():
-            return
-        stop_now, stop_why = self.board.should_stop()
-        if stop_now or self._stop_ev.is_set():
-            rec = self.board.record_attempt(
-                req, accepted=False, apply_mode="precheck_reject", reject_reason=f"System stopped: {stop_why}"
-            )
-            fut.set_result(rec)
-            return
-
-        dup_info = self.board.check_duplicate(req)
-        if dup_info:
-            rec = self.board.record_attempt(
-                req, accepted=False, apply_mode="precheck_reject", reject_reason=f"Duplicate patch ({dup_info})"
-            )
-            fut.set_result(rec)
-            return
-
-        if hasattr(self.engine, "is_effective_noop") and self.engine.is_effective_noop(req):
-            rec = self.board.record_attempt(req, accepted=False, apply_mode="precheck_reject",
-                                            reject_reason="No effective runtime change: requested values already match the accepted workers")
-            fut.set_result(rec)
-            return
-
-        is_direct_mode = getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct"
-        cold_only_rt = bool(getattr(self.engine, "disable_hot_runtime", False))
-        ok, err_reason, cand_sources = _resolve_acl_verifier()(
-            req,
-            self.engine.engine_dir,
-            cli_schema=None if is_direct_mode else self.board.cli_schema,
-            weight_resident_only=False if cold_only_rt else self.board.weight_resident_only,
-            engine_internal_only=self.board.engine_internal_only,
-            bare_direct_mode=is_direct_mode,
-            cold_only_runtime=cold_only_rt,
-        )
-        if not ok:
-            rec = self.board.record_attempt(
-                req, accepted=False, apply_mode="precheck_reject", reject_reason=err_reason
-            )
-            fut.set_result(rec)
-            return
-
+    def _admit_mixed_mode(self, req: PatchRequest, cand_sources: Dict[str, str],
+                          fut: concurrent.futures.Future[AttemptRecord]) -> Optional[bool]:
+        """For mixed-mode clients only. Resolve reload requirements or settle a rejected future."""
         from redrsi_serve.engine_taxonomy import (
             TIER_COLD_RESTART,
             TIER_HOT_FAST,
@@ -442,7 +431,9 @@ class CentralGPUScheduler:
             | set(req.prefill_launch_updates or {})
             | set(req.decode_launch_updates or {})
         )
-        hot_channel_ready = bool(getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False))
+        hot_channel_ready = bool(
+            getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False)
+        )
         if hasattr(self.engine, "requires_structural_reload"):
             cls_res = classify_engine_modification(
                 req,
@@ -460,7 +451,7 @@ class CentralGPUScheduler:
                     req, accepted=False, apply_mode="precheck_reject", reject_reason=tier_err
                 )
                 fut.set_result(rec)
-                return
+                return None
             req.resolved_eval_tier = cls_res.tier
             if req.recapture_decode_graph is None and cls_res.is_hot:
                 req.recapture_decode_graph = cls_res.recapture_decode_graph
@@ -487,7 +478,7 @@ class CentralGPUScheduler:
                 ),
             )
             fut.set_result(rec)
-            return
+            return None
 
         # Fast-Eval Rule 2: On large models (startup >= 45s), restrict cold restarts strictly to high-leverage macro topology/speculative/graph launch keys!
         HIGH_LEVERAGE_MACRO_KEYS = {
@@ -530,7 +521,7 @@ class CentralGPUScheduler:
                     ),
                 )
                 fut.set_result(rec)
-                return
+                return None
 
         if is_cold and is_parallel_mode and hot_channel_ready:
             is_breakthrough_macro = bool(
@@ -571,7 +562,69 @@ class CentralGPUScheduler:
                     ),
                 )
                 fut.set_result(rec)
-                return
+                return None
+        return is_cold
+
+    def _validate_on_cpu_and_enqueue(
+        self,
+        req: PatchRequest,
+        fut: concurrent.futures.Future[AttemptRecord],
+    ) -> None:
+        cpu_started = time.monotonic()
+        if fut.cancelled():
+            return
+        if self.cold_only:
+            resolve_cold(req)
+        stop_now, stop_why = self.board.should_stop()
+        if stop_now or self._stop_ev.is_set():
+            rec = self.board.record_attempt(
+                req, accepted=False, apply_mode="precheck_reject", reject_reason=f"System stopped: {stop_why}"
+            )
+            fut.set_result(rec)
+            return
+
+        dup_info = self.board.check_duplicate(req)
+        if dup_info:
+            rec = self.board.record_attempt(
+                req, accepted=False, apply_mode="precheck_reject", reject_reason=f"Duplicate patch ({dup_info})"
+            )
+            fut.set_result(rec)
+            return
+
+        is_direct_mode = getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct"
+        cold_only_rt = bool(getattr(self.engine, "disable_hot_runtime", False))
+        source_commit = self.board.current_commit
+        source_dir, stages = self.accepted_workspace(source_commit)
+        ok, err_reason, cand_sources = _resolve_acl_verifier()(
+            req,
+            source_dir,
+            cli_schema=None if is_direct_mode else self.board.cli_schema,
+            weight_resident_only=False if cold_only_rt else self.board.weight_resident_only,
+            engine_internal_only=self.board.engine_internal_only,
+            bare_direct_mode=is_direct_mode,
+            cold_only_runtime=cold_only_rt,
+            cold_only=self.cold_only,
+            supports_stage_launch=bool(getattr(self.engine, "decode_host", "")),
+        )
+        if not ok:
+            rec = self.board.record_attempt(
+                req, accepted=False, apply_mode="precheck_reject", reject_reason=err_reason
+            )
+            fut.set_result(rec)
+            return
+
+        # During cold startup, launch_cfg and stage overrides may still belong
+        # to an unaccepted candidate. Check for no-ops only on the GPU consumer.
+        if not self.cold_only and hasattr(self.engine, "is_effective_noop") and self.engine.is_effective_noop(req):
+            rec = self.board.record_attempt(req, accepted=False, apply_mode="precheck_reject",
+                                            reject_reason="No effective runtime change: requested values already match the accepted workers")
+            fut.set_result(rec)
+            return
+
+        # An observation channel is not permission to update a running worker.
+        is_cold = True if self.cold_only else self._admit_mixed_mode(req, cand_sources, fut)
+        if is_cold is None:
+            return
         if is_cold and hasattr(self.engine, 'engine_kind') and not is_direct_mode:
             self.board.update_agent_status(req.agent_id,req.role,'native_config_preflight',
                                            'Checking installed engine configuration on CPU',req.target_scope)
@@ -580,7 +633,7 @@ class CentralGPUScheduler:
             except Exception as exc:
                 native = {'status':'unavailable','reason':f'{type(exc).__name__}: {exc}'}
             if native['status']=='invalid':
-                if is_cold:
+                if is_cold and not self.cold_only:
                     with self._seq_lock:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
                 rec=self.board.record_attempt(req,accepted=False,apply_mode='precheck_reject',
@@ -596,9 +649,10 @@ class CentralGPUScheduler:
                 f"Precompiling {req.cuda_extension.ext_name} on CPU",
                 req.target_scope,
             )
-            c_ok, c_err = self.engine.precompile_cuda_extension_on_cpu(req.cuda_extension)
+            compiler = self._native_preflight.cpu_engine(source_dir, stages) if self.cold_only else self.engine
+            c_ok, c_err = compiler.precompile_cuda_extension_on_cpu(req.cuda_extension)
             if not c_ok:
-                if is_cold:
+                if is_cold and not self.cold_only:
                     with self._seq_lock:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
                 rec = self.board.record_attempt(
@@ -607,18 +661,25 @@ class CentralGPUScheduler:
                 fut.set_result(rec)
                 return
 
-        # Priority: 0 = hot_fast (<0.2s apply, 0s graph recapture), 1 = hot_graph (~4s graph recapture), 2 = cold_restart
+        # Every cold-only candidate enters the same queue class.
         prio = 2 if is_cold else (0 if getattr(req, "resolved_eval_tier", "") == "hot_fast" else 1)
         with self._seq_lock:
-            self._seq += 1
-            item = _QueuedItem(priority=prio, seq=self._seq, req=req, fut=fut, cpu_precheck_sec=time.monotonic() - cpu_started, source_commit=self.board.current_commit)
-        if self._stop_ev.is_set() or fut.cancelled():
-            if is_cold:
-                with self._seq_lock:
+            if self._stop_ev.is_set() or fut.cancelled():
+                item = None
+                if is_cold and not self.cold_only:
                     self._cold_in_flight = max(0, self._cold_in_flight - 1)
+            else:
+                # Assign the ready sequence and publish the item together, so
+                # another precheck cannot enqueue a later sequence first.
+                self._seq += 1
+                item = _QueuedItem(priority=prio, seq=self._seq, req=req, fut=fut,
+                                   cpu_precheck_sec=time.monotonic() - cpu_started,
+                                   source_commit=source_commit)
+                self._ready_q.put(item)
+        if item is None:
+            # A future's cancellation callback also acquires _seq_lock.
             fut.cancel()
             return
-        self._ready_q.put(item)
         self._event('enqueued', item)
         self._publish_queue()
 
@@ -642,7 +703,7 @@ class CentralGPUScheduler:
                 self._idle_started = None
             req, fut = item.req, item.fut
             if not fut.set_running_or_notify_cancel():
-                if item.priority == 2:
+                if item.priority == 2 and not self.cold_only:
                     with self._seq_lock:
                         self._cold_in_flight = max(0, self._cold_in_flight - 1)
                 continue
@@ -665,22 +726,19 @@ class CentralGPUScheduler:
             )
             is_cold = item.priority == 2
             measured_eval_s: Optional[float] = None
+            should_evolve = not self.cold_only
             try:
-                is_cold = (self.engine.requires_structural_reload(req) if hasattr(self.engine, 'requires_structural_reload')
-                           else bool(req.env_updates) or any(k not in HOT_RESIDENT_KEY_NAMES for k in all_l_keys))
-                # CPU filtering is advisory; never bypass rebase/accuracy/full
-                # measurement. A queued no-op must not consume a timing window.
-                if hasattr(self.engine, 'is_effective_noop') and self.engine.is_effective_noop(req):
-                    rec = self.board.record_attempt(req, accepted=False, apply_mode='precheck_reject',
-                                                    reject_reason='No effective runtime change after queued rebase')
-                    fut.set_result(rec)
-                    continue
+                if not self.cold_only:
+                    is_cold = (self.engine.requires_structural_reload(req) if hasattr(self.engine, 'requires_structural_reload')
+                               else bool(req.env_updates) or any(k not in HOT_RESIDENT_KEY_NAMES for k in all_l_keys))
                 ok, err_reason, cand_sources = _resolve_acl_verifier()(
                     req,
                     self.engine.engine_dir,
                     cli_schema=self.board.cli_schema,
                     weight_resident_only=self.board.weight_resident_only,
                     engine_internal_only=self.board.engine_internal_only,
+                    cold_only=self.cold_only,
+                    supports_stage_launch=bool(getattr(self.engine, "decode_host", "")),
                 )
                 if not ok:
                     rec = self.board.record_attempt(
@@ -688,7 +746,14 @@ class CentralGPUScheduler:
                     )
                     fut.set_result(rec)
                     continue
-                if hasattr(self.engine, "requires_structural_reload"):
+                # CPU filtering is advisory; never bypass rebase/accuracy/full
+                # measurement. A queued no-op must not consume a timing window.
+                if hasattr(self.engine, 'is_effective_noop') and self.engine.is_effective_noop(req):
+                    rec = self.board.record_attempt(req, accepted=False, apply_mode='precheck_reject',
+                                                    reject_reason='No effective runtime change after queued rebase')
+                    fut.set_result(rec)
+                    continue
+                if not self.cold_only and hasattr(self.engine, "requires_structural_reload"):
                     is_cold = self.engine.requires_structural_reload(req, candidate_sources=cand_sources)
 
                 with self._gpu_mutex:
@@ -697,7 +762,7 @@ class CentralGPUScheduler:
                     self.board.set_gpu_lock_state(
                         locked=True,
                         holder=req.agent_id,
-                        stage="fast_probe_and_verify",
+                        stage="cold_restart" if self.cold_only else "fast_probe_and_verify",
                         target_scope=req.target_scope,
                         ready_queue_depth=self._ready_q.qsize(),
                     )
@@ -709,12 +774,18 @@ class CentralGPUScheduler:
                     )
                     tel = res.setdefault("eval_telemetry", {})
                     tel.update(queue_wait_sec=round(queue_wait_sec, 3), cpu_precheck_sec=round(item.cpu_precheck_sec, 3))
-                    if res.get("accepted") and res.get("probe_ms"):
+                    if self.cold_only and tel.get("rollback_error"):
+                        tel["execution_failure"] = True
+                        # A failed restore leaves no safe parent for another dispatch.
+                        self.stop()
+                        self.board.request_failure(f"Rollback failed for {req.req_id}: {tel['rollback_error']}")
+                    failed = self.cold_only and bool(tel.get("execution_failure"))
+                    if not failed and res.get("accepted") and res.get("probe_ms"):
                         self.board.best_probe_ms = float(res["probe_ms"])
                     measured_eval_s = float(res.get("gpu_eval_sec") or 0.0)
                     rec = self.board.record_attempt(
                         req,
-                        accepted=bool(res["accepted"]),
+                        accepted=not failed and bool(res["accepted"]),
                         apply_mode=str(res["apply_mode"]),
                         after_ms=res.get("after_ms"),
                         after_tok_s=res.get("after_tok_s"),
@@ -734,13 +805,15 @@ class CentralGPUScheduler:
                             flush=True,
                         )
                     else:
-                        short_rej = str(rec.reject_reason or "").splitlines()[0][:120]
+                        verdict = "EXECUTION FAILURE" if failed else "REJECTED"
+                        short_rej = str(rec.reject_reason or "").partition("\n")[0][:120]
                         print(
-                            f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Trial #{rec.seq_id} REJECTED] "
+                            f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Trial #{rec.seq_id} {verdict}] "
                             f"role={rec.role} mode={rec.apply_mode} ({rec.gpu_eval_sec:.1f}s) | {short_rej}",
                             flush=True,
                         )
-                    if self.evolver is not None:
+                    should_evolve = not self.cold_only or (not failed and rec.apply_mode not in CPU_REJECTION_MODES)
+                    if should_evolve and self.evolver is not None:
                         try:
                             self.evolver.record_attempt_outcome(
                                 agent_id=req.agent_id,
@@ -779,28 +852,28 @@ class CentralGPUScheduler:
                     )
                 fut.set_result(rec)
             except Exception as exc:
+                should_evolve = not self.cold_only
                 self.board.set_gpu_lock_state(locked=False, ready_queue_depth=self._ready_q.qsize())
-                rec = self.board.record_attempt(
-                    req, accepted=False, apply_mode="runtime_error", reject_reason=f"Scheduler error: {exc}"
-                )
                 if not fut.done():
-                    fut.set_result(rec)
+                    fut.set_result(self._scheduler_error_record(req, exc))
             finally:
                 self._completed_dispatch(item, dispatch_started, measured_eval_sec=measured_eval_s)
-                if self.evolver is not None and self.team_mgr_ref is not None and getattr(self.team_mgr_ref, "agent_mode", "parallel") == "parallel":
+                if (should_evolve and self.evolver is not None and self.team_mgr_ref is not None
+                        and getattr(self.team_mgr_ref, "agent_mode", "parallel") == "parallel"):
                     try:
                         self.evolver.autoscale_fleet(team_mgr=self.team_mgr_ref, board=self.board, scheduler=self)
                         self.board.workflow_evolution = self.evolver.summary_dict()
                     except Exception:
                         pass
                 self._append_evolution_telemetry_row()
-                with self._seq_lock:
-                    if is_cold:
-                        self._cold_in_flight = max(0, self._cold_in_flight - 1)
-                        self._cold_evals_total += 1
-                        self._hot_evals_since_cold = 0
-                    else:
-                        self._hot_evals_since_cold += 1
+                if not self.cold_only:
+                    with self._seq_lock:
+                        if is_cold:
+                            self._cold_in_flight = max(0, self._cold_in_flight - 1)
+                            self._cold_evals_total += 1
+                            self._hot_evals_since_cold = 0
+                        else:
+                            self._hot_evals_since_cold += 1
 
     def _append_evolution_telemetry_row(self) -> None:
         """Persist fine-grained Static vs Dynamic Workflow & Tier telemetry (`evolution_telemetry.jsonl`) for paper ablation plots."""
@@ -809,25 +882,29 @@ class CentralGPUScheduler:
         try:
             b_dict = self.board.full_dict()
             acc = list(b_dict.get("accepted_ledger") or [])
-            rej = list(b_dict.get("rejected_ledger") or [])
-            gpu_rej = [
-                r for r in rej
-                if str(r.get("apply_mode") or "") not in ("precheck_reject", "unit_test_reject", "syntax_reject")
-                and float(r.get("gpu_eval_sec") or 0.0) > 0.05
-            ]
-            total_gpu = len(acc) + len(gpu_rej)
-            wasted_pct = round(100.0 * len(gpu_rej) / max(1, total_gpu), 2)
-
-            tier_counts = {"hot_fast": 0, "hot_graph": 0, "cold_restart": 0}
-            for item in acc + gpu_rej:
-                am = str(item.get("apply_mode") or "")
-                rt = str((item.get("eval_telemetry") or {}).get("resolved_eval_tier") or "")
-                if rt == "hot_fast" or am == "hot_sched":
-                    tier_counts["hot_fast"] += 1
-                elif rt == "cold_restart" or am == "structural_reload":
-                    tier_counts["cold_restart"] += 1
-                else:
-                    tier_counts["hot_graph"] += 1
+            if self.cold_only:
+                # rejected_recent is a bounded display window, not a lifetime count.
+                gpu_rejections = int(b_dict.get("gpu_rejected_count", 0))
+            else:
+                rej = list(b_dict.get("rejected_recent") or [])
+                gpu_rej = [
+                    r for r in rej
+                    if str(r.get("apply_mode") or "") not in ("precheck_reject", "unit_test_reject", "syntax_reject")
+                    and float(r.get("gpu_eval_sec") or 0.0) > 0.05
+                ]
+                gpu_rejections = len(gpu_rej)
+                tier_counts = {"hot_fast": 0, "hot_graph": 0, "cold_restart": 0}
+                for item in acc + gpu_rej:
+                    am = str(item.get("apply_mode") or "")
+                    rt = str((item.get("eval_telemetry") or {}).get("resolved_eval_tier") or "")
+                    if rt == "hot_fast" or am == "hot_sched":
+                        tier_counts["hot_fast"] += 1
+                    elif rt == "cold_restart" or am == "structural_reload":
+                        tier_counts["cold_restart"] += 1
+                    else:
+                        tier_counts["hot_graph"] += 1
+            total_gpu = len(acc) + gpu_rejections
+            wasted_pct = round(100.0 * gpu_rejections / max(1, total_gpu), 2)
 
             active_roles: List[str] = []
             if self.team_mgr_ref is not None:
@@ -868,10 +945,15 @@ class CentralGPUScheduler:
                 "bottleneck_shares": {"kernel_pct": k_pct, "comm_pct": c_pct, "sched_graph_pct": sg_pct},
                 "total_gpu_trials": total_gpu,
                 "accepted_trials": len(acc),
-                "zero_gain_gpu_trials": len(gpu_rej),
+                "zero_gain_gpu_trials": gpu_rejections,
                 "wasted_trial_pct": wasted_pct,
-                "tier_counts": tier_counts,
             }
+            if self.cold_only:
+                row.update({key: b_dict.get(key, 0) for key in (
+                    "rejected_count", "execution_failure_count", "golden_reached_count", "full_benchmark_count",
+                )})
+            else:
+                row["tier_counts"] = tier_counts
             tel_fp = self.board.run_dir / "evolution_telemetry.jsonl"
             with tel_fp.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")

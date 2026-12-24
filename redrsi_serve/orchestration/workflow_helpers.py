@@ -326,7 +326,40 @@ def summarize_board_breakers_and_ortho(
     }
 
 
-def launch_implementation_from_investigation(decision, acl):
+def format_cold_optimization_guide(engine_kind: str, acl: Dict[str, Any]) -> str:
+    """Keep engine-specific investigation hints separate from worker deployment."""
+    hints = [
+        "The controller automatically applies every candidate with `cold_restart` in a new worker. "
+        "It manages IPC weight reuse. Leave the worker's weight-cache settings unchanged.",
+        "Use observed startup, queue and evaluation times to estimate the cost of a trial. "
+        "The throughput score excludes startup and warmup.",
+        "Use only the files, flags and extensions permitted by your role. "
+        "Source-only edits limited to __init__ or load_weights are outside scope.",
+    ]
+    if engine_kind == "sglang":
+        hints.append(
+            "SGLang: inspect scheduler and batch handling in managers/*, cache and memory pools in "
+            "mem_cache/*, and stage routing in disaggregation/* and connector/*. Check forward_extend "
+            "and decode dispatch through model_executor/*, models/*, layers/*, distributed/* and "
+            "speculative/*. Verify the active attention, MoE, norm, sampling and quantization kernels "
+            "against actual graph coverage, batch sizes and padding."
+        )
+    elif engine_kind in ("vllm", "vllm-ascend", "vllm_ascend"):
+        hints.append(
+            "vLLM / vLLM-Ascend: trace v1/engine, v1/core and executor dispatch into the GPU or NPU "
+            "worker, input batch handling, v1/sample, logits processing, spec_decode and eplb. Follow "
+            "the selected models, layers, attention, distributed and @CustomOp paths, including "
+            "vllm_ascend implementations. Graph replay can hide individual kernels in profiles."
+        )
+    if acl.get("allow_cuda_cpp_extension"):
+        hints.append(
+            "For native ops, include `cuda_extension` with ext_name, cuda_source and/or cpp_source, "
+            "optional extra_cuda_cflags and a PYBIND11_MODULE binding. Import it from your source edit."
+        )
+    return "\n".join(hints)
+
+
+def launch_implementation_from_investigation(decision, acl, *, cold_only: bool = False):
     """Reuse an exact, schema-known launch proposal; all normal gates still run.
 
     This only eliminates redundant Analyze/Implement model calls. Mixed source,
@@ -352,6 +385,8 @@ def launch_implementation_from_investigation(decision, acl):
         keys.update(values)
     if not keys or not keys <= known:
         return None
+    if cold_only:
+        return {**proposal, "eval_mode": "cold_restart", "summary": decision["summary"]}
     from redrsi_serve.engine_taxonomy import SGLANG_TIER0_HOT_FAST_KEYS, SGLANG_TIER1_HOT_GRAPH_KEYS
     auto_tier = (
         "hot_fast"

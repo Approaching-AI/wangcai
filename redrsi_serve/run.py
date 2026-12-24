@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from redrsi_serve.board import SharedOptimizationBoard
 from redrsi_serve.bootstrap import initialize_with_recovery
 from redrsi_serve.engine import ResidentSGLangEngine, _resolve_serving_python
+from redrsi_serve.reference_pack import digest, load_pack
 from redrsi_serve.gui import append_control_command, main as gui_main, resolve_board_file
 from redrsi_serve.scheduler_and_agents import (
     AGENT_TEAM_SPECS,
@@ -32,7 +33,7 @@ from redrsi_serve.scheduler_and_agents import (
     load_dotenv_if_present,
 )
 from redrsi_serve.skills_kb import RoleSkillsAndKnowledgeBase, compute_scenario_id
-from redrsi_serve.process_ownership import enable_child_subreaper, reap_zombie_children
+from redrsi_serve.process_ownership import enable_child_subreaper, owned_processes, reap_zombie_children, terminate_owned
 from redrsi_serve.workflow_evolution import WorkflowAndFleetEvolver
 
 
@@ -46,6 +47,68 @@ def _update_latest_symlink(run_dir: pathlib.Path) -> None:
             link_p.symlink_to(run_dir)
         except OSError:
             pass
+
+
+def _validate_resume(engine, args):
+    """Validate the last accepted checkpoint before marking the saved board as running."""
+    run_dir = engine.run_dir
+    snapshot = json.loads((run_dir / "shared_board.json").read_text())
+    saved = json.loads((run_dir / "search_protocol.json").read_text())
+    if (snapshot.get("evaluation_mode") != "cold_only" or saved.get("evaluation_mode") != "cold_only"
+            or not snapshot.get("current_commit") or not snapshot.get("baseline_tok_s")
+            or snapshot.get("base_commit") != saved.get("baseline_commit")):
+        raise ValueError("Resume requires an initialized cold-only run")
+    if engine.current_git_head() != snapshot["current_commit"]:
+        raise RuntimeError("Accepted commit differs from the engine workspace")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=engine.engine_dir):
+        raise RuntimeError("Cannot resume a modified engine checkout")
+    launch_file = engine.engine_dir / "orsi_accepted_launch.json"
+    launch = json.loads(launch_file.read_text()) if launch_file.exists() else saved.get("baseline_launch")
+    if launch != snapshot.get("current_launch"):
+        raise ValueError("Accepted launch settings differ from the saved board")
+    if (saved["workload"] != engine.slo_contract or saved["engine_kind"] != engine.engine_kind
+            or saved["model_path"] != str(engine.model_path) or saved["topology"] != engine.topology_summary
+            or saved["decode_host"] != engine.decode_host or saved["peer_hosts"] != engine.peer_hosts
+            or saved["agent_mode"] != args.agent_mode or saved["engine_internal_only"] != args.engine_internal_only
+            or saved["min_gain_pct"] != args.min_gain_pct):
+        raise ValueError("Resume requires the original workload, model, engine, topology and search settings")
+    if not (engine.engine_dir / "orsi_accepted_stage_overrides.json").exists():
+        if saved["initial_env_digest"] != digest(engine.env_overrides):
+            raise ValueError("Resume requires the original --engine-env-json")
+    engine.reference_pack = str(pathlib.Path(engine.reference_pack or saved["reference_pack_path"]).resolve())
+    if load_pack(engine, engine.reference_pack) != saved["reference_pack_sha256"]:
+        raise ValueError("Resume requires the original frozen reference pack")
+    return saved
+
+
+def _write_search_protocol(engine, args, board, previous):
+    # Preserve the first measured search window for matched-budget comparisons.
+    # A resume is an additional session with its own wall-clock allowance.
+    protocol = previous or {
+        "evaluation_mode": "cold_only", "agent_mode": args.agent_mode,
+        "engine_internal_only": board.engine_internal_only, "min_gain_pct": args.min_gain_pct,
+        "workload": engine.slo_contract, "baseline_commit": board.base_commit,
+        "baseline_launch": board.current_launch, "initial_env_digest": digest(engine.env_overrides),
+        "model_path": str(engine.model_path), "engine_kind": engine.engine_kind,
+        "topology": engine.topology_summary, "decode_host": engine.decode_host, "peer_hosts": engine.peer_hosts,
+        "reference_pack_sha256": engine.reference_pack_sha256,
+        "quality_scope": "fixed-input numerical screening, not end-task qualification",
+    }
+    protocol["reference_pack_path"] = str(pathlib.Path(engine.reference_pack or engine.run_dir / "reference_pack.json").resolve())
+    budget_key = "search_budget_minutes"
+    if not args.bootstrap_only:
+        if "search_started_ts" in protocol:
+            budget_key = "resume_budget_minutes"
+            protocol.setdefault("resume_sessions", []).append({"started_ts": time.time(), "commit": board.current_commit,
+                                                                 "budget_minutes": args.max_minutes})
+        else:
+            protocol["search_started_ts"] = time.time()
+        protocol[budget_key] = args.max_minutes
+    path = engine.run_dir / "search_protocol.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(protocol, indent=2))
+    tmp.replace(path)
+    return budget_key
 
 
 def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) -> int:
@@ -75,7 +138,8 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
 
     init_overrides: Dict[str, Any] = json.loads(args.launch_json) if args.launch_json else {}
     src_arg = pathlib.Path(args.engine_src) if args.engine_src and args.engine_src != "auto" else pathlib.Path("auto")
-    is_non_rsi_control = args.agent_mode in ("direct", "serial")
+    if resuming:
+        src_arg = run_dir / "engine"
     is_bare_direct = args.agent_mode == "direct"
     engine = ResidentSGLangEngine(
         run_dir=run_dir,
@@ -94,21 +158,21 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         peer_hosts=getattr(args, "peer_hosts", ""),
         ssh_port=args.ssh_port,
         reference_pack=args.reference_pack,
-        resident_prefill_capacity=0 if is_non_rsi_control else args.resident_prefill_capacity,
+        resident_prefill_capacity=0,
         profile_python_stacks=False if is_bare_direct else args.profile_python_stacks,
         workload_mode=args.workload_mode,
-        weight_resident_only=False if is_non_rsi_control else bool(getattr(args, "weight_resident_only", False)),
+        weight_resident_only=False,
         minimal_baseline=bool(getattr(args, "minimal_baseline", False)),
         shared_prefix_tokens=int(getattr(args, "shared_prefix_tokens", 0)),
         input_len_buckets=str(getattr(args, "input_len_buckets", "")),
         agent_session_spec=str(getattr(args, "agent_session_spec", "") or ""),
-        disable_hot_runtime=is_non_rsi_control,
         skip_runtime_profiling=is_bare_direct,
     )
     if args.engine_env_json:
         engine.env_overrides = {
             str(k): str(v) for k, v in json.loads(args.engine_env_json).items()
         }
+    prior_protocol = _validate_resume(engine, args) if resuming else None
     eff_tp = engine.total_accelerators
     board = SharedOptimizationBoard(
         run_dir=run_dir,
@@ -117,12 +181,13 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         tp_size=eff_tp,
         sol_stop_ratio=args.sol_stop_ratio,
         max_consecutive_no_gain=args.max_no_gain,
+        cold_only=True,
     )
     board.topology_summary = engine.topology_summary
     board.engine_internal_only = bool(getattr(args, "engine_internal_only", False))
     restored = board.restore_from_existing() if resuming else False
-    if getattr(args, "engine_internal_only", False):
-        board.engine_internal_only = True
+    if resuming and not restored:
+        raise RuntimeError("Cannot resume a run without a locked baseline")
 
     scenario_id = compute_scenario_id(
         engine_kind=engine.engine_kind,
@@ -144,6 +209,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             min_agents=int(getattr(args, "min_agents", 3)),
             max_agents=int(getattr(args, "max_agents", 8)),
             enable_turbo_fusion=(args.agent_mode == "parallel"),
+            cold_only=True,
         )
     )
     scheduler = CentralGPUScheduler(engine=engine, board=board, min_gain_pct=args.min_gain_pct, evolver=evolver)
@@ -164,7 +230,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
 
     print(
         f"[RedRSI-Serve] Run dir: {run_dir} | scenario={scenario_id} | "
-        f"engine={engine.engine_kind} | topology={engine.topology_summary}",
+        f"engine={engine.engine_kind} | mode=cold_restart | topology={engine.topology_summary}",
         flush=True,
     )
     print(f"[RedRSI-Serve] LLM Backend: {llm.model} @ {llm.api_base} | Terminal TUI: ./redrsi-serve tui", flush=True)
@@ -181,12 +247,15 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
 
     try:
         if restored:
+            engine.best_wave_ms = board.best_wave_ms
             cli_schema = engine.resume_workspace_and_start(board.current_launch, saved_probe_ms=board.best_probe_ms)
+            if engine.reference_pack_sha256 != prior_protocol["reference_pack_sha256"]:
+                raise ValueError("Reference pack changed during resume")
             board.set_environment_metadata(
                 cli_schema,
                 engine.accelerator_profile,
                 engine.model_introspection,
-                weight_resident_only=bool(engine.weight_resident_only and not args.allow_cold_restart),
+                weight_resident_only=False,
                 profiler_report=engine.profiler_report,
             )
         else:
@@ -206,7 +275,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 init_info.get("cli_schema") or {},
                 init_info.get("accelerator_profile") or engine.accelerator_profile,
                 init_info.get("model_introspection") or engine.model_introspection,
-                weight_resident_only=bool(engine.weight_resident_only and not args.allow_cold_restart),
+                weight_resident_only=False,
                 profiler_report=init_info.get("profiler_report") or engine.profiler_report,
             )
             board.set_baseline(
@@ -217,6 +286,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 roofline_info=init_info["roofline"],
                 hotspots=init_info["hotspots"],
                 probe_ms=float(init_info.get("probe_ms") or 0.0),
+                wave_ms=engine.best_wave_ms,
                 topology_summary=engine.topology_summary,
             )
             print(
@@ -227,23 +297,19 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 flush=True,
             )
 
+        board.latest_weight_cache = dict(engine.last_weight_cache_event)
         board.update_runtime_context(
             engine.accepted_runtime_launch,
             engine.baseline_startup_sec,
             getattr(engine, "resident_buffer_rows", {}),
             engine.accepted_runtime_capabilities,
         )
-        if getattr(args, "bootstrap_only", False):
-            print(f"[RedRSI-Serve] Bootstrap-only mode finished cleanly -> {run_dir / 'reference_pack.json'}", flush=True)
+        budget_key = _write_search_protocol(engine, args, board, prior_protocol)
+        if args.bootstrap_only:
+            pack = engine.reference_pack or run_dir / "reference_pack.json"
+            board.request_manual_stop("Bootstrap completed")
+            print(f"[RedRSI-Serve] Bootstrap-only mode finished cleanly -> {pack}", flush=True)
             return 0
-        (run_dir / "search_protocol.json").write_text(json.dumps({
-            "search_started_ts": time.time(), "agent_mode": args.agent_mode,
-            "engine_internal_only": board.engine_internal_only,
-            "reference_pack_sha256": engine.reference_pack_sha256,
-            "workload": engine.slo_contract, "baseline_commit": board.base_commit,
-            "search_budget_minutes": args.max_minutes,
-            "quality_scope": "fixed-input numerical screening, not end-task qualification",
-        }, indent=2))
         scheduler.start()
         if args.agent_mode in ("serial", "direct"):
             team_mgr.MAX_SPECIALISTS = 0
@@ -268,7 +334,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 try:
                     sp_fp = run_dir / "search_protocol.json"
                     if sp_fp.is_file():
-                        disk_budget = float(json.loads(sp_fp.read_text(encoding="utf-8")).get("search_budget_minutes") or 0.0)
+                        disk_budget = float(json.loads(sp_fp.read_text(encoding="utf-8")).get(budget_key) or 0.0)
                         if disk_budget > active_budget_min:
                             active_budget_min = disk_budget
                             deadline = search_t0_mono + active_budget_min * 60.0
@@ -285,11 +351,19 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     finally:
         # Budget/convergence shutdown must cancel readiness waits just like a
         # SIGTERM. A live launcher can outlast its failed workers for minutes.
-        if not args.keep_server_alive:
+        keep = (args.keep_server_alive and board.status != "stopped_error"
+                and not engine._stop_requested.is_set() and bool(board.current_commit))
+        if not keep:
             engine.request_stop()
         team_mgr.stop_all()
         scheduler.stop(wait=True)
-        if not args.keep_server_alive:
+        if keep and board.status != "stopped_error":
+            try:
+                engine.ensure_accepted_service()
+            except Exception as exc:
+                board.request_failure(f"Cannot keep accepted service alive: {exc}")
+                keep = False
+        if not keep or board.status == "stopped_error":
             engine.stop_server()
             reap_zombie_children()
         if len(board.accepted_ledger) > 0:
@@ -334,6 +408,7 @@ def _make_initial_board_snapshot(args: argparse.Namespace) -> Dict[str, Any]:
     now_ts = round(time.time(), 2)
     return {
         "version": "12.4.0",
+        "evaluation_mode": "cold_only",
         "status": "initializing",
         "stop_reason": "",
         "started_ts": now_ts,
@@ -386,6 +461,26 @@ def cmd_start(args: argparse.Namespace) -> int:
     else:
         run_dir = (base_runs / f"redrsi-{ts}").resolve()
 
+    if args.weight_resident_only or args.resident_prefill_capacity:
+        raise ValueError("Cold restart cannot enforce resident workers or reserve a hot prefill budget")
+    initial = {key.replace("-", "_"): val for key, val in json.loads(args.launch_json or "{}").items()}
+    if (initial.get("weight_cache_mode") not in (None, "off")
+            or initial.get("weight_cache_socket") or "weight_cache_timeout" in initial):
+        raise ValueError("The controller owns the IPC daemon and client. Omit weight-cache flags or select off.")
+    # Validate before publishing 'latest' or writing the detached initial board.
+    if args.resume_dir:
+        snapshot = json.loads((run_dir / "shared_board.json").read_text())
+        if snapshot.get("evaluation_mode") != "cold_only" or not snapshot.get("current_commit"):
+            raise ValueError("Resume requires an initialized cold-only run. Use a fresh run for legacy history.")
+    elif not args._internal_worker and any((run_dir / name).exists() for name in (
+        "shared_board.json", "attempts.jsonl", "task_notes.json", "scenario_experience.jsonl",
+        "control_inbox.jsonl", "engine", "search_protocol.json", "workflow_evolution_state.json", "direct_goal",
+        "reference_pack.json", "weight_cache_base.txt", "native_preflight", "csrc_ext", "ipc", "nested_workflows",
+    )):
+        raise ValueError("Run directory already contains experiment data. Use a new directory or --resume-dir.")
+
+    if initial.get("weight_cache_mode") == "off":
+        args.launch_json = json.dumps(initial)
     if args._internal_worker or args.foreground:
         return _run_controller_foreground(args, run_dir)
 
@@ -464,8 +559,25 @@ def _pid_is_alive(pid: int) -> bool:
         return True
 
 
+def _stop_retained_workers(run_dir: pathlib.Path) -> None:
+    """Handle --keep-server-alive and a controller exit before its final cleanup."""
+    from redrsi_serve.runtime.weight_cache import wait_for_exit
+
+    with open("/tmp/redrsi-serve-accelerator.lock", "a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Only the active controller may tear down its live transaction.
+            return
+        for owner in (run_dir, run_dir / "ipc" / "owner"):
+            identities = owned_processes(owner)
+            if identities:
+                terminate_owned(owner, identities=identities)
+                wait_for_exit(identities)
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
-    board_fp = resolve_board_file(args.run_dir or None)
+    board_fp = resolve_board_file(args.run_dir or None).resolve()
     run_dir = board_fp.parent
     signaled: List[tuple[str, int, pathlib.Path]] = []
     for label, fname in (("daemon", "daemon.pid"), ("web observatory", "web.pid")):
@@ -514,6 +626,9 @@ def cmd_stop(args: argparse.Namespace) -> int:
         for _, p, fp in signaled:
             if not _pid_is_alive(p):
                 fp.unlink(missing_ok=True)
+    if board_fp.is_file() and json.loads(board_fp.read_text()).get("evaluation_mode") == "cold_only":
+        _stop_retained_workers(run_dir)
+    if signaled:
         print(f"RedRSI-Serve shutdown complete ({run_dir}).", flush=True)
     return 0
 
@@ -652,12 +767,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--shared-prefix-tokens", type=int, default=0, help="Construct RAG/Agent shared-prefix workload where 60%%+ requests share a common system prompt prefix")
     p_start.add_argument("--input-len-buckets", default="", help="Comma-separated input token length buckets for heterogeneous online traffic (e.g. '1024,2048,3072,4096')")
     p_start.add_argument("--agent-session-spec", default="", help="Optional multi-turn multimodal agent_session benchmark spec ('multimodal_agent' preset or JSON path) optimizing Agent TTFT P90 with locally cached images")
-    p_start.add_argument("--weight-resident-only", action="store_true", help="Explicitly lock search to weight-resident hot swaps only")
+    p_start.add_argument("--weight-resident-only", action="store_true", help=argparse.SUPPRESS)
     p_start.add_argument("--min-gain-pct", type=float, default=0.35, help="Minimum end-to-end throughput gain percentage required to promote a candidate (default: 0.35)")
     p_start.add_argument("--reference-pack", default="", help="Reuse frozen exact inputs and numerical tolerances; never recalibrate against candidate")
     p_start.add_argument("--engine-env-json", default="", help="Explicit initial native-engine environment overrides")
     p_start.add_argument("--bootstrap-evidence", default="", help="Continue matching failed startup investigation from a prior bootstrap attempt directory")
-    p_start.add_argument("--resident-prefill-capacity", type=int, default=0, help="Experimental native startup capacity envelope; restore active prefill budget before measurement")
+    p_start.add_argument("--resident-prefill-capacity", type=int, default=0, help=argparse.SUPPRESS)
     p_start.add_argument("--profile-python-stacks", action="store_true", help="Opt-in SGLang CPU stack attribution; hardware profiling remains enabled by default")
     p_start.add_argument("--agent-mode", choices=["parallel", "serial", "direct"], default="parallel", help="Parallel workflow, serial workflow, or same-LLM free direct-goal control; identical evaluator")
     p_start.add_argument("--min-agents", type=int, default=3, help="Minimum parallel specialist floor for dynamic fleet autoscaling")
@@ -667,8 +782,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--sol-stop-ratio", type=float, default=0.95, help="Hardware Roofline Speed-of-Light ratio threshold for early convergence (default: 0.95; 0 disables SOL stop)")
     p_start.add_argument("--max-no-gain", type=int, default=0, help="Stop after N consecutive no-gain GPU evals (0 = unlimited, stop only on Roofline/max-minutes/manual)")
     p_start.add_argument("--max-minutes", type=float, default=0.0, help="Wall-clock optimization budget in minutes after baseline lock (0 = unlimited)")
-    p_start.add_argument("--allow-cold-restart", action="store_true", help="Allow slow cold-restart CLI flags even when model startup >35s")
-    p_start.add_argument("--engine-internal-only", action="store_true", help="Strictly lock optimizations inside inference engine source/kernels (forbid external CLI launch/env flags) for 100%% resident fast eval & out-of-the-box engine.patch delivery")
+    p_start.add_argument("--allow-cold-restart", action="store_true", help="Compatibility flag. Every candidate starts new workers, reusing compatible SGLang weights.")
+    p_start.add_argument("--engine-internal-only", action="store_true", help="Restrict optimizations to engine source and kernels, without CLI or environment updates")
     p_start.add_argument("--lang", choices=["en", "zh"], default="en", help="UI language: 'en' (default) or 'zh'")
     p_start.add_argument("--web-port", type=int, default=8899, help="Port for auto-started Web Observatory (0 to disable)")
     p_start.add_argument("--no-web", action="store_true", help="Do not auto-start the local Web Observatory")

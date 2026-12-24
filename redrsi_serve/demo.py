@@ -21,6 +21,8 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
 
     board_payload: Dict[str, Any] = {
         "version": "1.0.0",
+        "evaluation_mode": "cold_only",
+        "is_demo": True,
         "status": "running",
         "stop_reason": "",
         "started_ts": t0,
@@ -29,7 +31,7 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
         "model_name": "Qwen-27B",
         "gpu_name": "NVIDIA H800",
         "tp_size": 8,
-        "topology_summary": "8x NVIDIA H800 (80GB HBM3 · SGLang RSI-Adapted)",
+        "topology_summary": "Demo · 8x NVIDIA H800 (80GB HBM3 · SGLang)",
         "accelerator_profile": {
             "vendor": "nvidia",
             "count": 8,
@@ -84,7 +86,7 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
         "gpu_lock": {
             "locked": True,
             "holder": "agent_kernel_attn",
-            "stage": "Tier-2 Graph Hot-Swap & E2E Δp Gate",
+            "stage": "cold_restart",
             "target_scope": "sglang/srt/layers/attention/flashinfer_backend.py",
             "ready_queue_depth": 2,
             "gpu_busy_total_s": 652.0,
@@ -96,17 +98,17 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
                 "no_ready_total_sec": 42.5,
                 "profile": {"state": "fresh", "coalesced_accepts": 5},
                 "ready": [
-                    {"agent_id": "agent_schedule", "class": "Tier-1 Policy Refresh", "wait_sec": 4.2, "estimated_service_sec": 18.3, "req_id": "req-37"},
-                    {"agent_id": "agent_comm_compile", "class": "Tier-2 Code Hot-Swap", "wait_sec": 9.8, "estimated_service_sec": 24.5, "req_id": "req-36"},
+                    {"agent_id": "agent_comm_compile", "class": "cold", "wait_sec": 9.8, "estimated_service_sec": 24.5, "req_id": "req-36"},
+                    {"agent_id": "agent_schedule", "class": "cold", "wait_sec": 4.2, "estimated_service_sec": 24.5, "req_id": "req-37"},
                 ],
             },
         },
         "agents": [
             {"agent_id": "agent_coordinator", "role": "global_coordinator", "state": "2/6_analyze", "detail": "Evaluating DP2xTP4 KV headroom & chunked prefill synergy", "target": "launch::dp_size,tp_size", "submissions": 8, "accepts": 2, "prompt_tokens": 112000, "completion_tokens": 18400, "llm_tok_s": 58.2, "last_think_sec": 19.4, "hot_plugged": False},
-            {"agent_id": "agent_kernel_attn", "role": "kernel_attn", "state": "testing_on_gpu", "detail": "Tier-2 hot-swapping fused speculative verify mask kernel", "target": "flashinfer_backend.py", "submissions": 10, "accepts": 1, "prompt_tokens": 148000, "completion_tokens": 24100, "llm_tok_s": 61.5, "last_think_sec": 22.0, "hot_plugged": False},
+            {"agent_id": "agent_kernel_attn", "role": "kernel_attn", "state": "testing_on_gpu", "detail": "Starting fresh workers for the fused speculative verify mask kernel", "target": "flashinfer_backend.py", "submissions": 10, "accepts": 1, "prompt_tokens": 148000, "completion_tokens": 24100, "llm_tok_s": 61.5, "last_think_sec": 22.0, "hot_plugged": False},
             {"agent_id": "agent_spec_graph", "role": "spec_graph", "state": "3/6_implement", "detail": "Expanding CUDA Graph batch buckets [1..64] for multi-step draft verify", "target": "cuda_graph_runner.py", "submissions": 9, "accepts": 1, "prompt_tokens": 131000, "completion_tokens": 21900, "llm_tok_s": 54.7, "last_think_sec": 24.1, "hot_plugged": False},
-            {"agent_id": "agent_schedule", "role": "schedule", "state": "5/6_queued_sjf", "detail": "Queued Tier-1 live policy refresh for prefill token budget (18.3s est.)", "target": "scheduler.py", "submissions": 5, "accepts": 1, "prompt_tokens": 82000, "completion_tokens": 12600, "llm_tok_s": 59.0, "last_think_sec": 16.8, "hot_plugged": True},
-            {"agent_id": "agent_comm_compile", "role": "comm_compile", "state": "5/6_queued_sjf", "detail": "Queued custom NVLS symmetric all-reduce threshold patch", "target": "custom_all_reduce.py", "submissions": 4, "accepts": 0, "prompt_tokens": 64000, "completion_tokens": 9800, "llm_tok_s": 57.1, "last_think_sec": 18.2, "hot_plugged": True},
+            {"agent_id": "agent_schedule", "role": "schedule", "state": "5/6_queued_gpu", "detail": "Queued prefill token budget change", "target": "scheduler.py", "submissions": 5, "accepts": 1, "prompt_tokens": 82000, "completion_tokens": 12600, "llm_tok_s": 59.0, "last_think_sec": 16.8, "hot_plugged": True},
+            {"agent_id": "agent_comm_compile", "role": "comm_compile", "state": "5/6_queued_gpu", "detail": "Queued custom NVLS symmetric all-reduce threshold patch", "target": "custom_all_reduce.py", "submissions": 4, "accepts": 0, "prompt_tokens": 64000, "completion_tokens": 9800, "llm_tok_s": 57.1, "last_think_sec": 18.2, "hot_plugged": True},
         ],
         "fleet_events": [
             {"ts": t0 + 620, "op": "-prune", "agent_id": "agent_kernel_norm", "role": "kernel_norm", "reason": "RMSNorm share dropped <2.1%"},
@@ -122,21 +124,20 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
         "accepted_count": 5,
         "rejected_count": 31,
         "accepted_ledger": [
-            {"seq_id": 4, "git_commit": "b41c902", "agent_id": "agent_coordinator", "role": "global_coordinator", "apply_mode": "tier3_cached", "gpu_eval_sec": 49.8, "after_tok_s": 2021.5, "speedup_pct": 89.00, "target_scope": "topology::tp4_dp2_data_parallel_attn", "hypothesis": "Restructure TP8 -> TP4xDP2 data-parallel attention via Tier-3 IPC cached weight reboot (0.8s weight attach, Δp=0.0000)", "finished_ts": t0 + 432},
-            {"seq_id": 11, "git_commit": "c82e114", "agent_id": "agent_spec_graph", "role": "spec_graph", "apply_mode": "hot_graph", "gpu_eval_sec": 24.6, "after_tok_s": 3583.2, "speedup_pct": 77.25, "target_scope": "speculative::multi_step_verify_cuda_graph", "hypothesis": "Enable 3-step speculative draft-verify with Tier-2 localized CUDA Graph recapture (Δp=0.0000)", "finished_ts": t0 + 660},
-            {"seq_id": 18, "git_commit": "d19a773", "agent_id": "agent_kernel_attn", "role": "kernel_attn", "apply_mode": "hot_code", "gpu_eval_sec": 22.9, "after_tok_s": 4941.6, "speedup_pct": 37.91, "target_scope": "srt/speculative/eagle_utils.py::memoize_verify_idx", "hypothesis": "Eliminate per-step GPU torch.arange allocation & host stream sync in target verification (Δp=0.0000)", "finished_ts": t0 + 894},
-            {"seq_id": 27, "git_commit": "e05b340", "agent_id": "agent_schedule", "role": "schedule", "apply_mode": "hot_sched", "gpu_eval_sec": 17.8, "after_tok_s": 4995.0, "speedup_pct": 1.08, "target_scope": "scheduler::chunked_prefill_16384_token_budget", "hypothesis": "Tier-1 live policy refresh expanding chunked prefill token budget without restart (Δp=0.0000)", "finished_ts": t0 + 1310},
-            {"seq_id": 34, "git_commit": "e94d81b", "agent_id": "agent_coordinator", "role": "global_coordinator", "apply_mode": "hot_sched", "gpu_eval_sec": 18.1, "after_tok_s": 5059.3, "speedup_pct": 1.29, "target_scope": "scheduler::dp_prefix_affinity_admission", "hypothesis": "Enable prefix-aware DP worker routing to eliminate cross-rank KV fragmentation (4.73x total, Δp=0.0000)", "finished_ts": t0 + 1590},
+            {"seq_id": 4, "git_commit": "b41c902", "agent_id": "agent_coordinator", "role": "global_coordinator", "apply_mode": "structural_reload", "gpu_eval_sec": 49.8, "after_tok_s": 2021.5, "speedup_pct": 89.00, "target_scope": "topology::tp4_dp2_data_parallel_attn", "hypothesis": "Restructure TP8 -> TP4xDP2 data-parallel attention", "finished_ts": t0 + 432},
+            {"seq_id": 11, "git_commit": "c82e114", "agent_id": "agent_spec_graph", "role": "spec_graph", "apply_mode": "structural_reload", "gpu_eval_sec": 24.6, "after_tok_s": 3583.2, "speedup_pct": 77.25, "target_scope": "speculative::multi_step_verify_cuda_graph", "hypothesis": "Enable 3-step speculative draft-verify with fresh CUDA Graph capture (Δp=0.0000)", "finished_ts": t0 + 660},
+            {"seq_id": 18, "git_commit": "d19a773", "agent_id": "agent_kernel_attn", "role": "kernel_attn", "apply_mode": "structural_reload", "gpu_eval_sec": 22.9, "after_tok_s": 4941.6, "speedup_pct": 37.91, "target_scope": "srt/speculative/eagle_utils.py::memoize_verify_idx", "hypothesis": "Eliminate per-step GPU torch.arange allocation & host stream sync in target verification (Δp=0.0000)", "finished_ts": t0 + 894},
+            {"seq_id": 27, "git_commit": "e05b340", "agent_id": "agent_schedule", "role": "schedule", "apply_mode": "structural_reload", "gpu_eval_sec": 17.8, "after_tok_s": 4995.0, "speedup_pct": 1.08, "target_scope": "scheduler::chunked_prefill_16384_token_budget", "hypothesis": "Expand the chunked prefill token budget (Δp=0.0000)", "finished_ts": t0 + 1310},
+            {"seq_id": 34, "git_commit": "e94d81b", "agent_id": "agent_coordinator", "role": "global_coordinator", "apply_mode": "structural_reload", "gpu_eval_sec": 18.1, "after_tok_s": 5059.3, "speedup_pct": 1.29, "target_scope": "scheduler::dp_prefix_affinity_admission", "hypothesis": "Enable prefix-aware DP worker routing to eliminate cross-rank KV fragmentation (4.73x total, Δp=0.0000)", "finished_ts": t0 + 1590},
         ],
         "rejected_recent": [
             {"seq_id": 29, "agent_id": "agent_kernel_attn", "role": "kernel_attn", "apply_mode": "pre_gpu_acl", "gpu_eval_sec": 0.01, "reject_reason": "Pre-GPU Zero-Trust Block: modification outside editable engine surface rejected in 10ms"},
             {"seq_id": 31, "agent_id": "agent_spec_graph", "role": "spec_graph", "apply_mode": "golden_reject", "gpu_eval_sec": 2.10, "reject_reason": "E2E Lossless Fidelity Gate: mean Δp=0.0182 > calibrated floor 0.0025 -> instant atomic rollback"},
-            {"seq_id": 35, "agent_id": "agent_comm_compile", "role": "comm_compile", "apply_mode": "hot_code", "gpu_eval_sec": 19.40, "reject_reason": "Throughput 5012.4 tok/s (-0.93% vs 5059.3 frontier) -> transactional symbol revert"},
+            {"seq_id": 35, "agent_id": "agent_comm_compile", "role": "comm_compile", "apply_mode": "structural_reload", "gpu_eval_sec": 19.40, "reject_reason": "Throughput 5012.4 tok/s (-0.93% vs 5059.3 frontier) -> restore accepted version"},
         ],
         "workflow_evolution": {
             "generation": 4,
             "default_mode": "adaptive_dual_loop",
-            "dead_symbols": ["srt/layers/layernorm.py::unused_fp32_fallback", "srt/models/qwen3.py::legacy_eager_attn"],
         },
     }
 
@@ -148,12 +149,12 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
     (run_dir / "daemon.log").write_text(
         "\n".join([
             "[RedRSI-Serve] Baseline locked: 1069.60 tok/s (E2E golden reference frozen, Δp floor calibrated)",
-            "[TaskScheduler] Dispatched #4 (Tier-3 Cached Reboot: 0.79s IPC weight attach) -> ACCEPTED 2021.5 tok/s (1.89x)",
+            "[TaskScheduler] Dispatched #4 (cold_restart) -> ACCEPTED 2021.5 tok/s (1.89x)",
             "[InnerEvolution] Bottleneck shifted away from RMSNorm -> pruned kernel_norm (-), spawned schedule (+) & comm_compile (+)",
-            "[TaskScheduler] Dispatched #11 (Tier-2 Graph Hot-Swap: 24.6s) -> ACCEPTED 3583.2 tok/s (3.35x, Δp=0.0000)",
-            "[TaskScheduler] Dispatched #18 (Tier-2 Code Hot-Swap: 22.9s) -> ACCEPTED 4941.6 tok/s (4.62x, Δp=0.0000)",
-            "[FidelityGate] Blocked #31 in 2.1s (Δp=0.0182 exceeded lossless threshold) -> atomic symbol rollback complete",
-            "[TaskScheduler] Dispatched #34 (Tier-1 Policy Live Refresh: 18.1s) -> ACCEPTED 5059.3 tok/s (4.73x, Δp=0.0000)",
+            "[TaskScheduler] Dispatched #11 (cold_restart) -> ACCEPTED 3583.2 tok/s (3.35x, Δp=0.0000)",
+            "[TaskScheduler] Dispatched #18 (cold_restart) -> ACCEPTED 4941.6 tok/s (4.62x, Δp=0.0000)",
+            "[FidelityGate] Blocked #31 in 2.1s (Δp=0.0182 exceeded lossless threshold) -> candidate rollback complete",
+            "[TaskScheduler] Dispatched #34 (cold_restart) -> ACCEPTED 5059.3 tok/s (4.73x, Δp=0.0000)",
         ]) + "\n",
         encoding="utf-8",
     )

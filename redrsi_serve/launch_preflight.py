@@ -5,9 +5,12 @@ CPU rejection filter, not proof that a candidate will launch or run correctly.
 Unknown imports/unsupported resolver paths remain unknown, never a GPU pass.
 """
 import argparse
+import copy
 import json
 import pathlib
+import re
 import sys
+import tempfile
 import time
 import traceback
 import types
@@ -15,7 +18,6 @@ import hashlib
 import os
 import subprocess
 import threading
-from redrsi_serve.source_control import clone_independent
 
 
 class NativeLaunchPreflight:
@@ -24,41 +26,71 @@ class NativeLaunchPreflight:
         self.engine, self.board = engine, board
         self._snapshot_lock = threading.Lock()
         self._baseline_lock = threading.Lock()
-        self._base_env = engine.build_env() if hasattr(engine, 'build_env') else os.environ.copy()
+        self._initial_overrides = dict(getattr(engine, 'env_overrides', None) or {})
+
+    def accepted_workspace(self, commit):
+        """Pin CPU readers to the accepted tree even while the live checkout is being evaluated."""
+        from redrsi_serve.source_control import clone_independent
+
+        source = self.engine.engine_dir
+        if not (source / '.git').exists():
+            return source, {'env': dict(self._initial_overrides)}
+        if not re.fullmatch(r'[0-9a-f]{4,64}', commit):
+            raise ValueError('Expected the accepted engine commit ID')
+        snapshot = self.board.run_dir / 'native_preflight' / 'source' / commit
+        with self._snapshot_lock:
+            if not (snapshot / '.git').is_dir():
+                snapshot.parent.mkdir(parents=True, exist_ok=True)
+                # A failed checkout must not leave a half-populated snapshot for the next reader.
+                with tempfile.TemporaryDirectory(dir=snapshot.parent) as tmp:
+                    tree = pathlib.Path(tmp) / 'tree'
+                    clone_independent(source, tree, no_checkout=True)
+                    subprocess.run(['git', 'checkout', '--detach', commit], cwd=tree,
+                                   check=True, capture_output=True, timeout=30)
+                    tree.rename(snapshot)
+        stages_file = snapshot / 'orsi_accepted_stage_overrides.json'
+        stages = json.loads(stages_file.read_text()) if stages_file.is_file() else {}
+        stages.setdefault('env', dict(self._initial_overrides))
+        return snapshot, stages
+
+    def cpu_engine(self, snapshot, stages):
+        """Build CPU subprocess environments without touching the GPU transaction's mutable settings."""
+        engine = copy.copy(self.engine)
+        engine.engine_dir = snapshot
+        engine.env_overrides = dict(stages['env'])
+        engine.csrc_build_dir = self.board.run_dir / 'native_preflight' / 'cpu_extensions'
+        return engine
 
     def check(self, request):
+        # This file also runs as an isolated subprocess with an empty PYTHONPATH.
+        from redrsi_serve.cold_runtime import effective_updates, merge_launch
+
         engine = self.engine
         if engine.engine_kind != 'sglang' or request.all_edits() or request.env_updates or request.cuda_extension:
             return {'status':'unavailable', 'reason':'CPU launch filter applies to pure SGLang launch changes'}
         with self.board._lock:
             commit = self.board.current_commit
             baseline = dict(self.board.current_launch)
-        root = engine.run_dir / 'native_preflight'
-        snapshot = root / 'source' / commit
+            observed = dict(getattr(self.board, 'runtime_context', {}).get('effective_launch') or {})
+        root = self.board.run_dir / 'native_preflight'
         root.mkdir(parents=True, exist_ok=True)
-        with self._snapshot_lock:
-            if not (snapshot / '.git').is_dir():
-                snapshot.parent.mkdir(parents=True, exist_ok=True)
-                clone_independent(engine.engine_dir,snapshot,no_checkout=True)
-                subprocess.run(['git','checkout','--detach',commit],cwd=snapshot,check=True,capture_output=True,timeout=30)
-        stages_file = snapshot / 'orsi_accepted_stage_overrides.json'
-        stages = json.loads(stages_file.read_text()) if stages_file.exists() else {}
+        snapshot, stages = self.accepted_workspace(commit)
+        request = effective_updates(engine, request, baseline=baseline, stages=stages, observed=observed)
+        proposed_base = merge_launch(baseline, request.launch_updates)
         cases = []
         if engine.decode_host:
-            from redrsi_serve.engine import _PREFILL_ONLY_KEYS, _DECODE_ONLY_KEYS
-            for stage, excluded in [('prefill',_DECODE_ONLY_KEYS),('decode',_PREFILL_ONLY_KEYS)]:
-                previous = {**baseline, **(stages.get(stage) or {})}
-                proposed = {**baseline, **request.launch_updates, **(stages.get(stage) or {}),
-                            **getattr(request, stage+'_launch_updates')}
-                for config in (previous,proposed):
-                    for key in excluded:
-                        config.pop(key,None)
-                    config.update(disaggregation_mode=stage,disaggregation_transfer_backend='mooncake')
+            from redrsi_serve.runtime.hardware import stage_launch
+            for stage in ('prefill', 'decode'):
+                prior = stages.get(stage) or {}
+                previous = stage_launch(baseline, prior, stage)
+                overrides = merge_launch(prior, getattr(request, stage + '_launch_updates'))
+                proposed = stage_launch(proposed_base, overrides, stage)
                 if previous != proposed:
                     cases.append((stage,previous,proposed))
         else:
-            cases.append(('single',baseline,{**baseline,**request.launch_updates}))
-        env = {**self._base_env, **(stages.get('env') or {})}
+            cases.append(('single',baseline,proposed_base))
+        cpu = self.cpu_engine(snapshot, stages)
+        env = cpu.build_env() if hasattr(cpu, 'build_env') else {**os.environ, **stages['env']}
         env.pop('OPEN_RSI_V12_CMD_DIR',None)
         env.update(CUDA_VISIBLE_DEVICES='', PYTHONPATH='', OPEN_RSI_V12_HOT_HOOK='0')
         results = []

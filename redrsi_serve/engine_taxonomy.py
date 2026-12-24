@@ -876,6 +876,52 @@ _GRAPH_SHARED_OUT_PATCH = '''    # [RedRSI-Serve Native Hot-Reload: GraphSharedO
             self.orsi_expand_in_place(rows)'''
 
 
+_IPC_PROOF_MARKER = "# RedRSI IPC mapping proof v1"
+
+
+def _patch_ipc_proof(source: str) -> str:
+    """Instrument supported loaders in the private engine snapshot only."""
+    start = "    def load_model(\n"
+    miss = '        if cache_data is None:\n            if self.weight_cache_mode == "daemon":'
+    mapped = '        self._start_daemon_liveness_watchdog(cache_data.get("pid"))'
+    if _IPC_PROOF_MARKER in source or any(source.count(a) != 1 for a in (start, miss, mapped)):
+        return source
+    # An optional draft may share the target's model path and GPU. Never fetch
+    # its weights from the target socket, even when their tensor shapes agree.
+    wrapper = f'''    {_IPC_PROOF_MARKER}
+    def load_model(self, *, model_config, device_config):
+        import os
+        proof = os.environ.get("OPEN_RSI_IPC_PROOF_DIR")
+        if not proof:
+            return self._orsi_load_model(model_config=model_config, device_config=device_config)
+        if getattr(model_config, "is_draft_model", False):
+            return self._fallback_load(model_config, device_config)
+        try:
+            return self._orsi_load_model(model_config=model_config, device_config=device_config)
+        except Exception:
+            with open(os.path.join(proof, "failed"), "w"):
+                pass
+            raise
+
+    def _orsi_load_model(
+'''
+    refusal = '''        if cache_data is None:
+            if __import__("os").environ.get("OPEN_RSI_IPC_PROOF_DIR"):
+                raise RuntimeError("[IpcModelLoader] Main model requires a matching daemon")
+            if self.weight_cache_mode == "daemon":'''
+    proof = '''
+        import json as _json, os as _os
+        _proof = _os.environ.get("OPEN_RSI_IPC_PROOF_DIR")
+        if _proof:
+            _config = cache_data["config"]
+            with open(_os.path.join(_proof, str(_os.getpid()) + ".json"), "x") as _f:
+                _json.dump(dict(generation=_os.environ["OPEN_RSI_ENGINE_GENERATION"],
+                                worker=_os.getpid(), daemon=cache_data["pid"], socket=self.socket_path,
+                                tp_rank=_config["tp_rank"], pp_rank=_config["pp_rank"]), _f)
+'''
+    return source.replace(start, wrapper, 1).replace(miss, refusal, 1).replace(mapped, mapped + proof, 1)
+
+
 def patch_sglang_source_for_hot_reload(engine_dir: pathlib.Path) -> Dict[str, Any]:
     """Patch SGLang source files inside `engine_dir` so SGLang natively supports:
     1. In-place `ReqToTokenPool` expansion (`max_running_requests` hot scaling)
@@ -918,8 +964,15 @@ def patch_sglang_source_for_hot_reload(engine_dir: pathlib.Path) -> Dict[str, An
             gso_fp.write_text(g_cand, encoding="utf-8")
             patched_files.append(gso_rel)
 
-    # 3. Enable Zero-Copy CUDA IPC WeightCache (`--weight-cache-mode client`) alongside `--speculative-algorithm`:
-    #    Target model maps 100% zero-copy from GPU HBM (<0.4s); 1-layer MTP/EAGLE draft head falls back to RAM PageCache (~0.5s).
+    patched_files.extend(patch_sglang_weight_cache(engine_dir)["patched_files"])
+    return {"patched_files": patched_files, "count": len(patched_files)}
+
+
+def patch_sglang_weight_cache(engine_dir: pathlib.Path) -> Dict[str, Any]:
+    """Install the IPC client adapter without adding resident hot-scaling methods."""
+    patched_files: List[str] = []
+    # Enable Zero-Copy CUDA IPC WeightCache alongside speculative decoding.
+    #    Map target weights from the verified daemon. Load a separate draft from disk.
     mph_marker = "# [RedRSI-Serve Native Hot-Reload: WeightCache Client + Speculative Draft Fallback]"
     for mph_rel in ("python/sglang/srt/arg_groups/model_path_hook.py", "sglang/srt/arg_groups/model_path_hook.py"):
         mph_fp = engine_dir / mph_rel
@@ -942,17 +995,19 @@ def patch_sglang_source_for_hot_reload(engine_dir: pathlib.Path) -> Dict[str, An
         ipc_fp = engine_dir / ipc_rel
         if ipc_fp.is_file():
             i_src = ipc_fp.read_text(encoding="utf-8")
+            i_cand = _patch_ipc_proof(i_src)
             i_anchor = '            if result.get("status") != "ok":\n                daemon_config = result.get("daemon_config", {})'
             if ipc_marker not in i_src and i_anchor in i_src:
                 i_rep = (
                     '            if result.get("status") != "ok":\n'
                     '                daemon_config = result.get("daemon_config", {})\n'
                     f"                {ipc_marker}\n"
-                    '                if self.weight_cache_mode == "client":\n'
+                    '                if self.weight_cache_mode == "client" and not __import__("os").environ.get("OPEN_RSI_IPC_PROOF_DIR"):\n'
                     '                    logger.info("[IpcModelLoader] Client config/draft arch differs from daemon (%s vs %s); falling back to RAM PageCache loader.", engine_config.model_arch, daemon_config.get("model_arch"))\n'
                     "                    return None"
                 )
-                i_cand = i_src.replace(i_anchor, i_rep, 1)
+                i_cand = i_cand.replace(i_anchor, i_rep, 1)
+            if i_cand != i_src:
                 ast.parse(i_cand)
                 ipc_fp.write_text(i_cand, encoding="utf-8")
                 patched_files.append(ipc_rel)

@@ -1037,6 +1037,9 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
     global _ACTIVE_BACKUP, _GRAPH_DIRTY
     action = str(cmd.get("action") or "")
     scheduler = controller.scheduler
+    if os.environ.get("OPEN_RSI_COLD_ONLY") == "1" and action not in ("ping", "operator_probe"):
+        _write_rank0_status(cmd, {"ok": False, "error": "Worker mutation disabled in cold mode"})
+        return False
     try:
         expected=os.environ.get('OPEN_RSI_ENGINE_GENERATION','')
         if action!='ping' and expected and cmd.get('generation')!=expected:
@@ -1119,7 +1122,8 @@ def _handle_orsi_command(controller: Any, cmd: Dict[str, Any]) -> bool:
     except Exception as exc:
         tb = traceback.format_exc()[-1800:]
         try:
-            _revert_active(scheduler, recapture=False)
+            if os.environ.get("OPEN_RSI_COLD_ONLY") != "1":
+                _revert_active(scheduler, recapture=False)
         except Exception:
             pass
         _write_rank0_status(cmd, {"ok": False, "recovery_required": True,

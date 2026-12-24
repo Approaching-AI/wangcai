@@ -34,7 +34,15 @@ I18N_TUI: Dict[str, Dict[str, str]] = {
         "stop_at": "Stop @",
         "accel_lock": "Task Scheduler",
         "locked_by": "LOCKED by",
-        "idle_lock": "IDLE (ready for next hot-swap / cached candidate)",
+        "idle_lock": "IDLE (ready for the next candidate)",
+        "weights": "Latest worker startup",
+        "cache_failed": "Startup failed",
+        "cache_hit": "IPC reuse",
+        "cache_rebuilt": "IPC rebuilt",
+        "cache_full": "Full load",
+        "golden": "Reached Golden",
+        "full_eval": "Completed full benchmark",
+        "exec_failure": "Execution failures",
         "ready_q": "ReadyQ",
         "eval_occ": "Dev. Busy (Eval Lock)",
         "dev_samples": "Device SM/AICore samples: mean",
@@ -74,7 +82,15 @@ I18N_TUI: Dict[str, Dict[str, str]] = {
         "stop_at": "收敛阈值",
         "accel_lock": "验证任务调度",
         "locked_by": "独占评测中:",
-        "idle_lock": "空闲待命 (随时派发下一项热更新/缓存重启候选)",
+        "idle_lock": "空闲待命（等待下一候选）",
+        "weights": "最近一次 Worker 启动",
+        "cache_failed": "启动失败",
+        "cache_hit": "IPC 复用",
+        "cache_rebuilt": "IPC 重建",
+        "cache_full": "完整加载",
+        "golden": "进入 Golden",
+        "full_eval": "完成全量评测",
+        "exec_failure": "执行故障",
         "ready_q": "就绪队列",
         "eval_occ": "设备评测忙占比",
         "dev_samples": "硬件算力采样均值",
@@ -179,6 +195,17 @@ def render_terminal_frame(d: Dict[str, Any], lang: str = "en") -> str:
         f" {C_BOLD}{t['accel_lock']}:{C_RESET} {lock_str}  |  {t['ready_q']}: {gl.get('ready_queue_depth', 0)}  |  "
         f"{t['eval_occ']}: {gl.get('gpu_busy_ratio_pct', 0)}%"
     )
+    if d.get("evaluation_mode") == "cold_only":
+        cache = d.get("latest_weight_cache") or {}
+        mode = t["cache_failed"] if cache.get("ready") is False else t.get(f"cache_{cache.get('mode')}", "—")
+        startup = cache.get("startup_sec")
+        elapsed = f" {startup:.2f}s" if isinstance(startup, (int, float)) else ""
+        seq = f" #{cache['seq_id']}" if cache.get("seq_id") else ""
+        lines.append(
+            f" {t['weights']}{seq}: {mode}{elapsed}  |  {t['golden']}: {d.get('golden_reached_count', '—')}  |  "
+            f"{t['full_eval']}: {d.get('full_benchmark_count', '—')}  |  "
+            f"{t['exec_failure']}: {d.get('execution_failure_count', '—')}"
+        )
     scheduling = gl.get("scheduler") or {}
     hardware = d.get("hardware_utilization") or {}
     if hardware.get("available"):
@@ -267,8 +294,11 @@ def render_terminal_frame(d: Dict[str, Any], lang: str = "en") -> str:
     for r in rej[-6:]:
         lines.append(
             f"  {C_RED}✗ #{r['seq_id']:<2}{C_RESET} {r['agent_id']:<18} {r['apply_mode']:<16} ({r['gpu_eval_sec']:>5.1f}s) | "
-            f"{str(r.get('reject_reason') or '').splitlines()[0][:54]}"
+            f"{str(r.get('reject_reason') or '—').splitlines()[0][:54]}"
         )
+    for failure in (d.get("execution_failures_recent") or [])[-2:]:
+        reason = str(failure.get("reject_reason") or "—").splitlines()[0]
+        lines.append(f"  {C_YELLOW}! #{failure.get('seq_id')} {t['exec_failure']}{C_RESET} | {reason[:72]}")
     lines.append(f"{C_CYAN}=================================================================================================={C_RESET}")
     lines.append(f" {C_DIM}{t['footer']}{C_RESET}")
     return "\n".join(lines)

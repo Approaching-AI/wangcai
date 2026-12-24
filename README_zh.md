@@ -19,6 +19,8 @@
 
 </div>
 
+**当前分支 `wangcai-coldstart`** 每个进入评测的候选都启动新 Worker。支持 IPC 的 NVIDIA SGLang 部署可以复用独立进程中的兼容权重。下文的论文数据和架构图对应原系统。本分支的运行说明与验证范围见[冷启动指南](docs/cold-start/feasibility.md)。
+
 ---
 
 ## 🔥 最新动态
@@ -126,7 +128,7 @@ EOF
 
 #### 第 3 步：一行命令启动自主优化
 
-默认 `--engine-src auto`（离线/内网无外网环境也可用）会自动把 Pod 内已安装的 `sglang` / `vllm` / `vllm-ascend` 源码快照成独立 Git 工作树放到 `./runs/<run-id>/engine`（**绝不修改全局 `site-packages`**），并自动注入三层热更新 Hook：
+默认 `--engine-src auto`（离线/内网无外网环境也可用）会自动把 Pod 内已安装的 `sglang` / `vllm` / `vllm-ascend` 源码快照成独立 Git 工作树放到 `./runs/<run-id>/engine`（**绝不修改全局 `site-packages`**），并安装 Worker 观测接口。冷启动默认启用。
 
 ```bash
 ./redrsi-serve start \
@@ -134,7 +136,6 @@ EOF
   --engine-src auto \
   --engine-kind auto \
   --minimal-baseline \
-  --allow-cold-restart \
   --max-minutes 30 \
   --daemon
 ```
@@ -165,12 +166,7 @@ EOF
 ./redrsi-serve stop
 ```
 
-**怎么确认已经跑通？（查看 `tail -f runs/latest/daemon.log` 的正常示例）：**
-```text
-[RedRSI-Serve] Baseline locked! 1069.6 tok/s (Full=44875ms, FastProbe=1412ms) | Roofline SOL=5980.0 tok/s
-[RedRSI-Serve ...] [Trial #1 ACCEPTED] role=schedule mode=hot_sched (18.1s) -> 1245.0 tok/s (+16.40%)
-[RedRSI-Serve ...] [Trial #2 ACCEPTED] role=kernel_attn mode=hot_code (22.9s) -> 1890.4 tok/s (+51.84%)
-```
+在 `runs/latest/shared_board.json` 确认 `evaluation_mode=cold_only`。实际评测记录使用 `apply_mode=structural_reload`。查看 `latest_weight_cache` 时先检查 `ready`。启动成功后，`hit` 表示复用，`rebuilt` 表示新建或重建缓存，`full` 表示独立完整加载。
 
 **产物保存在哪里（`runs/latest/` 文件速查）：**
 

@@ -366,6 +366,8 @@ class RSIWorkerExtension:
             raise ValueError("Worker process generation mismatch")
 
         action = command.get("action")
+        if os.environ.get("OPEN_RSI_COLD_ONLY") == "1" and action not in ("ping", "operator_probe", "profile_detach"):
+            raise ValueError("Worker mutation disabled in cold mode")
         if action == "profile_detach":
             self.profiler = None
             return {"ok": True, "run_dir": root, "rank": int(self.rank),

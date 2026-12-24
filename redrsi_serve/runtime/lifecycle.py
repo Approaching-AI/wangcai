@@ -8,6 +8,7 @@ import contextlib
 import glob
 import gzip
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -52,9 +53,9 @@ from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
 from redrsi_serve.reference_pack import load_pack, save_pack
 from redrsi_serve.runtime.hardware import (
     _ADMIN_KEY,
-    _DECODE_ONLY_KEYS,
+    stage_launch,
     _NO_PROXY_OPENER,
-    _PREFILL_ONLY_KEYS,
+    uses_dp_pool,
     HOT_GRAPH_SCHED_KEYS,
     HOT_SCHED_KEYS,
     _cuda_compat_needed,
@@ -71,6 +72,7 @@ from redrsi_serve.runtime.hardware import (
 )
 from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
+from . import weight_cache
 
 
 def first_boot_timeout_for(vendor: str, env_override: Optional[str] = None) -> float:
@@ -244,6 +246,16 @@ class EngineLifecycleMixin:
         if self._vllm_control_enabled:
             env['OPEN_RSI_CONTROL_TOKEN']=self._vllm_control_token
         env['OPEN_RSI_ENGINE_GENERATION']=self._generation_id
+        if getattr(self, "cold_only", False):
+            # -B alone still reads .pyc. Equal-length edits and rollbacks can
+            # share a source mtime; isolate reads for each worker generation.
+            env.update(OPEN_RSI_COLD_ONLY="1", OPEN_RSI_V12_CMD_DIR=str(self.run_dir),
+                       OPEN_RSI_V12_HOT_HOOK="0" if getattr(self, "disable_hot_runtime", False) else "1",
+                       PYTHONDONTWRITEBYTECODE="1",
+                       PYTHONPYCACHEPREFIX=str(self.run_dir / ".pycache" / self._generation_id))
+            for key in ("OPEN_RSI_IPC_PROOF_DIR", "SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE",
+                        "SGLANG_WEIGHT_CACHE_READY_TEMPLATE"):
+                env.pop(key, None)
         return env
 
     def request_stop(self):
@@ -259,12 +271,24 @@ class EngineLifecycleMixin:
 
     def ensure_accepted_service(self):
         """Recover before diagnostics, including the frozen numerical gate."""
-        if self._server_dirty:
-            self.start_or_restart_server()
-            ok, reason, *_ = self._run_golden_accuracy(record_reference=False)
-            if not ok:
+        if getattr(self, "cold_only", False) and not self._server_dirty:
+            proc = getattr(self, "proc", None)
+            if proc is not None and proc.poll() is not None:
                 self._server_dirty = True
-                raise RuntimeError('Accepted service recovery failed numerical gate: '+reason)
+            elif getattr(self, "_weight_cache_ranks", None):
+                try:
+                    weight_cache.verify_mapping(self)
+                except weight_cache.IPCStartupError:
+                    self._server_dirty = True
+        if self._server_dirty:
+            try:
+                self.start_or_restart_server()
+                ok, reason, *_ = self._run_golden_accuracy(record_reference=False)
+                if not ok:
+                    raise RuntimeError('Accepted service recovery failed numerical gate: '+reason)
+            except Exception:
+                self._server_dirty = True
+                raise
 
     def run_operator_probe(self, spec):
         self.ensure_accepted_service()
@@ -410,6 +434,8 @@ class EngineLifecycleMixin:
         threading.Thread(target=_warm_worker, name="orsi-pagecache-prewarm", daemon=True).start()
 
     def _compute_weight_cache_sig(self, cfg_map: Dict[str, Any]) -> Tuple[Any, ...]:
+        if getattr(self, "cold_only", False):
+            return weight_cache.signature(self, cfg_map, self.build_env())
         return (
             str(getattr(self, "model_path", "")),
             int(cfg_map.get("tp_size") or 1),
@@ -466,6 +492,9 @@ class EngineLifecycleMixin:
 
     def _stop_weight_cache_daemon(self) -> None:
         procs = list(getattr(self, "_weight_cache_procs", []) or [])
+        if getattr(self, "cold_only", False):
+            weight_cache.stop_daemons(self)
+            return
         self._weight_cache_procs = []
         self._weight_cache_sig = None
         sock_tpl = getattr(self, "_weight_cache_sock_prefix", "")
@@ -489,6 +518,8 @@ class EngineLifecycleMixin:
 
     def _ensure_weight_cache_daemon(self, boot_launch: Dict[str, Any], base_env: Dict[str, str]) -> bool:
         """Ensure per-GPU Zero-Copy CUDA IPC WeightCacheDaemon is running for `boot_launch` topology."""
+        if getattr(self, "cold_only", False):
+            return weight_cache.prepare(self, boot_launch, base_env)
         if not self._supports_sglang_ipc_weight_cache(boot_launch):
             self._stop_weight_cache_daemon()
             return False
@@ -596,10 +627,31 @@ class EngineLifecycleMixin:
         return False
 
     def start_or_restart_server(self) -> None:
+        if not getattr(self, "cold_only", False):
+            return self._start_server_once()
+        self._server_dirty = True
+        started = time.monotonic()
+        self.last_weight_cache_event = {"mode": "full", "reason": "unsupported", "rank_count": 0, "ready": False}
+        try:
+            try:
+                self._start_server_once()
+            except weight_cache.IPCStartupError as exc:
+                # One bounded retry of this candidate. Keep the CLI, sources
+                # and environment intact. Always stop clients before owners.
+                self.stop_server()
+                self.last_weight_cache_event.update(mode="full", reason=str(exc), rank_count=0)
+                self._start_server_once(full_load=True)
+            self.last_weight_cache_event["ready"] = True
+        finally:
+            self.last_weight_cache_event.update(generation=getattr(self, "_generation_id", ""),
+                                                startup_sec=round(time.monotonic() - started, 3))
+
+    def _start_server_once(self, *, full_load=False) -> None:
         if self._stop_requested.is_set():raise InterruptedError('Engine startup cancelled')
+        cold = getattr(self, "cold_only", False)
         boot_preview = dict(self.launch_cfg)
         prev_wc_sig = getattr(self, "_weight_cache_sig", None)
-        keep_wc = bool(
+        keep_wc = cold or bool(
             prev_wc_sig is not None
             and prev_wc_sig == self._compute_weight_cache_sig(boot_preview)
         )
@@ -611,21 +663,36 @@ class EngineLifecycleMixin:
         self._generation_id=secrets.token_hex(16)
         self._vllm_control_token=secrets.token_hex(32)
         env = self.build_env()
-        ts = int(time.time())
+        ts = time.time_ns() if cold else int(time.time())
         self._active_log_paths = []
         # Reserve a native launch-time buffer envelope, then restore the actual
         # scheduling budget before any inference/measurement. Never resize a
         # symmetric P2P allocation underneath an already-captured graph.
         boot_launch = dict(self.launch_cfg)
-        if not self.decode_host and "weight_cache_mode" not in boot_launch:
+        if cold:
+            # The cache is an execution detail. A stale accepted launch or
+            # explicit client flag may never reconnect on the full-load retry.
+            if self.decode_host or boot_launch.get("weight_cache_mode") == "off":
+                self._stop_weight_cache_daemon()
+                self.last_weight_cache_event["reason"] = "split deployment" if self.decode_host else "disabled"
+            if boot_launch.get("weight_cache_mode") != "off":
+                boot_launch.pop("weight_cache_mode", None)
+            if self.engine_kind == "sglang" and getattr(self, "custom_launch_cmd", ""):
+                args = self._launch_module_args()
+                for index, arg in enumerate(args):
+                    option, sep, value = arg.partition("=")
+                    if option == "--weight-cache-mode" and (value if sep else (args + [""])[index + 1]) != "off":
+                        raise ValueError("Cold startup manages --weight-cache-mode")
+        if not full_load and not self.decode_host and "weight_cache_mode" not in boot_launch:
             if self._ensure_weight_cache_daemon(boot_launch, env):
                 boot_launch["weight_cache_mode"] = "client"
                 schema = getattr(self, "_cli_schema_cache", None) or {}
-                if (not schema or "skip_server_warmup" in schema) and "skip_server_warmup" not in boot_launch:
+                if not cold and (not schema or "skip_server_warmup" in schema) and "skip_server_warmup" not in boot_launch:
                     boot_launch["skip_server_warmup"] = True
+        ipc_client = cold and boot_launch.get("weight_cache_mode") == "client"
         active_prefill = {**self.launch_cfg, **(self.prefill_overrides if self.decode_host else {})}
         original_prefill = {k:active_prefill[k] for k in ('chunked_prefill_size','max_prefill_tokens') if k in active_prefill}
-        reserve = self.engine_kind == 'sglang' and len(original_prefill) == 2 and all(isinstance(v,int) and v>0 for v in original_prefill.values())
+        reserve = not cold and self.engine_kind == 'sglang' and len(original_prefill) == 2 and all(isinstance(v,int) and v>0 for v in original_prefill.values())
         reserve = reserve and self.resident_prefill_capacity > max(original_prefill.values())
         if reserve:
             boot_launch.update(chunked_prefill_size=self.resident_prefill_capacity, max_prefill_tokens=self.resident_prefill_capacity)
@@ -672,7 +739,7 @@ class EngineLifecycleMixin:
                     peer_env_sub = {
                         k: v for k, v in env.items()
                         if k.startswith((
-                            "PYTHONPATH", "OPEN_RSI_", "VLLM_", "ASCEND_", "HCCL_", "GLOO_", "TP_", "PYTORCH_",
+                            "PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "OPEN_RSI_", "VLLM_", "ASCEND_", "HCCL_", "GLOO_", "TP_", "PYTORCH_",
                             "OMP_", "RAYON_", "TASK_QUEUE_", "RSI_", "TRITON_", "TORCH_", "TORCHINDUCTOR_",
                             "HF_", "TRANSFORMERS_", "NO_PROXY", "no_proxy", "LD_LIBRARY_PATH", "LD_PRELOAD", "PATH",
                         ))
@@ -722,7 +789,7 @@ class EngineLifecycleMixin:
                     peer_env_sub = {
                         k: v for k, v in env.items()
                         if k.startswith((
-                            "PYTHONPATH", "OPEN_RSI_", "VLLM_", "ASCEND_", "HCCL_", "GLOO_", "TP_", "PYTORCH_",
+                            "PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "OPEN_RSI_", "VLLM_", "ASCEND_", "HCCL_", "GLOO_", "TP_", "PYTORCH_",
                             "OMP_", "RAYON_", "TASK_QUEUE_", "RSI_", "TRITON_", "TORCH_", "TORCHINDUCTOR_",
                             "HF_", "TRANSFORMERS_", "NO_PROXY", "no_proxy", "LD_LIBRARY_PATH", "LD_PRELOAD", "PATH",
                         ))
@@ -798,6 +865,9 @@ class EngineLifecycleMixin:
             last_log_growth_ts = time.monotonic()
             while time.monotonic() < deadline:
                 if self._stop_requested.is_set():raise InterruptedError('Engine startup cancelled')
+                if ipc_client and ((self._weight_cache_proof / "failed").exists()
+                                   or any(p.poll() is not None for p in self._weight_cache_procs)):
+                    raise weight_cache.IPCStartupError("IPC loader or daemon failed")
                 try:
                     cur_sz = log_path.stat().st_size if log_path.is_file() else 0
                 except OSError:
@@ -812,14 +882,18 @@ class EngineLifecycleMixin:
                 from redrsi_serve.diagnostics import terminal_startup_failure
                 fatal=terminal_startup_failure(log_path)
                 if fatal:
-                    if boot_launch.get("weight_cache_mode") == "client" and any(t in str(fatal) for t in ("WeightCache", "IpcModelLoader")):
+                    if ipc_client and weight_cache.ipc_failure(str(fatal)):
+                        raise weight_cache.IPCStartupError("IPC startup error")
+                    if not cold and boot_launch.get("weight_cache_mode") == "client" and any(t in str(fatal) for t in ("WeightCache", "IpcModelLoader")):
                         self._ipc_weight_cache_blacklisted = True
                         self.stop_server(keep_weight_cache=False)
                         return self.start_or_restart_server()
                     raise RuntimeError(f'Terminal worker failure during startup: {fatal}')
                 if self.proc.poll() is not None:
                     log_txt = log_path.read_text(encoding="utf-8", errors="replace")
-                    if boot_launch.get("weight_cache_mode") == "client" and any(t in log_txt for t in ("WeightCacheModelLoader", "IpcModelLoader")):
+                    if ipc_client and weight_cache.ipc_failure(log_txt):
+                        raise weight_cache.IPCStartupError("IPC client exited during mapping")
+                    if not cold and boot_launch.get("weight_cache_mode") == "client" and any(t in log_txt for t in ("WeightCacheModelLoader", "IpcModelLoader")):
                         self._ipc_weight_cache_blacklisted = True
                         self.stop_server(keep_weight_cache=False)
                         return self.start_or_restart_server()
@@ -837,11 +911,17 @@ class EngineLifecycleMixin:
                             raise RuntimeError("Health response did not identify this run's resident workers")
                     elif self._vllm_control_enabled:
                         self._verify_vllm_workers()
+                    if ipc_client:
+                        weight_cache.verify_mapping(self)
+                        self.last_weight_cache_event.update(mode=self._weight_cache_mode,
+                                                            rank_count=len(self._weight_cache_ranks))
                     restore_prefill_budget()
                     self._server_dirty = False
                     if self.baseline_startup_sec <= 0.0:
                         self.baseline_startup_sec = round(time.monotonic() - t_boot, 2)
                     return
+                except weight_cache.IPCStartupError:
+                    raise
                 except Exception:
                     pass
                 time.sleep(0.25)
@@ -852,31 +932,22 @@ class EngineLifecycleMixin:
             raise RuntimeError(f"Engine startup timed out after {int(boot_timeout_s)}s")
 
         # --- 2-Node Orchestration: Either 1P1D PD-Disaggregated OR Symmetric 2-Node Data-Parallel Pool (`dp_pool`) ---
-        disagg_raw = str(self.launch_cfg.get("disaggregation_mode") or "").strip().lower()
-        use_dp_pool = disagg_raw in ("dp_pool", "null", "none", "disabled", "symmetric")
+        use_dp_pool = uses_dp_pool(self.launch_cfg)
         ib_devs = _detect_rdma_ib_devices()
         p_merged = {**boot_launch, **self.prefill_overrides}
         if reserve:
             original_prefill.update({k:v for k,v in self.prefill_overrides.items() if k in original_prefill})
             p_merged.update(chunked_prefill_size=self.resident_prefill_capacity, max_prefill_tokens=self.resident_prefill_capacity)
         d_merged = {**self.launch_cfg, **self.decode_overrides}
-        if use_dp_pool:
-            p_cfg = {k: v for k, v in p_merged.items() if not k.startswith("_") and not k.startswith("disagg")}
-            d_cfg = {k: v for k, v in d_merged.items() if not k.startswith("_") and not k.startswith("disagg")}
-        else:
-            p_cfg = {k: v for k, v in p_merged.items() if not k.startswith("_") and k not in _DECODE_ONLY_KEYS}
-            p_cfg.update({
-                "disaggregation_mode": "prefill",
-                "disaggregation_transfer_backend": "mooncake",
-                "disaggregation_bootstrap_port": self.bootstrap_port,
-                "disaggregation_ib_device": ib_devs,
-            })
-            d_cfg = {k: v for k, v in d_merged.items() if not k.startswith("_") and k not in _PREFILL_ONLY_KEYS}
-            d_cfg.update({
-                "disaggregation_mode": "decode",
-                "disaggregation_transfer_backend": "mooncake",
-                "disaggregation_ib_device": ib_devs,
-            })
+        if cold:
+            for launch in (p_merged, d_merged):
+                if launch.get("weight_cache_mode") != "off":
+                    launch.pop("weight_cache_mode", None)
+        p_cfg = stage_launch(boot_launch, p_merged, "prefill")
+        d_cfg = stage_launch(boot_launch, d_merged, "decode")
+        if not use_dp_pool:
+            p_cfg.update(disaggregation_bootstrap_port=self.bootstrap_port, disaggregation_ib_device=ib_devs)
+            d_cfg.update(disaggregation_ib_device=ib_devs)
 
         # 1. Start Decode (`D`) remotely on `decode_host` with `close_fds=True` so SSH returns in <0.05s!
         d_argv = [*self._launch_module_args(), "--host", "0.0.0.0", "--port", str(self.decode_port), *self._dict_to_cli_flags(d_cfg)]
@@ -885,7 +956,7 @@ class EngineLifecycleMixin:
         d_env_sub = {
             k: v
             for k, v in env.items()
-            if k.startswith(("PYTHONPATH", "OPEN_RSI_", "SGLANG_", "FLASHINFER_", "NCCL_", "HF_", "TRANSFORMERS_", "TRITON_", "TORCH_", "NO_PROXY", "no_proxy", "LD_LIBRARY_PATH"))
+            if k.startswith(("PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "OPEN_RSI_", "SGLANG_", "FLASHINFER_", "NCCL_", "HF_", "TRANSFORMERS_", "TRITON_", "TORCH_", "NO_PROXY", "no_proxy", "LD_LIBRARY_PATH"))
         }
         spawner_py = (
             "import os, pathlib, subprocess\n"
@@ -1005,16 +1076,16 @@ class EngineLifecycleMixin:
         raise RuntimeError("sglang_router startup timed out")
 
     def stop_server(self, *, keep_weight_cache: bool = False) -> None:
-        if not keep_weight_cache:
-            self._stop_weight_cache_daemon()
+        cold = getattr(self, "cold_only", False)
         # Snapshot descendants before signaling their parents; worker process
         # titles may have erased the inherited environment marker.
         local_owned = owned_processes(self.run_dir)
         for attr in ("router_proc", "proc"):
             p: Optional[subprocess.Popen[Any]] = getattr(self, attr, None)
             if p is not None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(p.pid, signal.SIGTERM)
+                if p.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(p.pid, signal.SIGTERM)
                 for _ in range(8):
                     if p.poll() is not None:
                         break
@@ -1022,12 +1093,20 @@ class EngineLifecycleMixin:
                 if p.poll() is None:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(p.pid, signal.SIGKILL)
+                    if cold:
+                        p.wait(timeout=4)
                 setattr(self, attr, None)
 
         terminate_owned(self.run_dir, identities=local_owned)
+        if cold:
+            weight_cache.wait_for_exit(local_owned)
+            self._server_dirty = True
+            self._hook_supported = False
+        if not keep_weight_cache:
+            self._stop_weight_cache_daemon()
         # Reap orphaned /dev/shm segments (e.g. torch_*, psm_*, engram_*, vllm_*) left by killed EngineCore workers
         shm_root = pathlib.Path("/dev/shm")
-        if shm_root.is_dir():
+        if not cold and shm_root.is_dir():
             open_shm = set()
             for fd_p in glob.glob("/proc/[0-9]*/fd/*"):
                 with contextlib.suppress(OSError):
@@ -1047,8 +1126,15 @@ class EngineLifecycleMixin:
         remote_targets = list(self.peer_hosts) if self.peer_hosts else ([self.decode_host] if self.decode_host else [])
         if remote_targets:
             cleanup = (pathlib.Path(__file__).resolve().parents[1] / "process_ownership.py").read_text()
+            if cold:
+                cleanup += "\n" + inspect.getsource(weight_cache.wait_for_exit)
             cleanup += (
-                f"\nterminate_owned({str(self.run_dir)!r})\n"
+                f"\nworkers = owned_processes({str(self.run_dir)!r})\n"
+                f"terminate_owned({str(self.run_dir)!r}, identities=workers)\n"
+            )
+            if cold:
+                cleanup += "wait_for_exit(workers)\n"
+            cleanup += "" if cold else (
                 "import glob, os, pathlib, shutil\n"
                 "sr = pathlib.Path('/dev/shm')\n"
                 "if sr.is_dir():\n"
@@ -1067,11 +1153,17 @@ class EngineLifecycleMixin:
                 "            except OSError: pass\n"
             )
             def _clean_peer(h: str) -> None:
+                if cold:
+                    result = self._run_peer_ssh(h, f"{shlex.quote(self.python_bin)} -c {shlex.quote(cleanup)}", timeout=15.0)
+                    if result.returncode:
+                        raise RuntimeError(f"Cannot confirm worker shutdown on {h}")
+                    return
                 with contextlib.suppress(Exception):
                     self._run_peer_ssh(h, f"{shlex.quote(self.python_bin)} -c {shlex.quote(cleanup)}", timeout=15.0)
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(remote_targets)) as pool:
                 list(pool.map(_clean_peer, remote_targets))
-        time.sleep(0.3)
+        if not cold:
+            time.sleep(0.3)
 
     def diagnostic_files(self):
         files={p.name:str(p) for p in getattr(self,'_active_log_paths',[]) if p.is_file()}
