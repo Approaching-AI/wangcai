@@ -19,7 +19,7 @@
 
 </div>
 
-**当前分支 `wangcai-coldstart`** 每个进入评测的候选都启动新 Worker。支持 IPC 的 NVIDIA SGLang 部署可以复用独立进程中的兼容权重。下文的论文数据和架构图对应原系统。本分支的运行说明与验证范围见[冷启动指南](docs/cold-start/feasibility.md)。
+**当前分支 `wangcai-coldstart`** 每个进入评测的候选都启动新 Worker，禁用代码和调度参数的原地热更新。支持 IPC 的 NVIDIA SGLang 部署优先复用独立进程中的兼容权重，IPC 不可用或启动失败时回退到完整加载。下文的论文数据和架构图对应原系统。本分支的运行说明与验证范围见[冷启动指南](docs/cold-start/feasibility.md)。
 
 ---
 
@@ -85,11 +85,11 @@ RedRSI-Serve 核心控制面、调度器、终端 TUI 与网页可视化面板 *
 如果你正在使用 **Claude Code**、**Codex**、**Cursor**、**Antigravity** 或 **DeepSeek Harness**，直接把下面这段话发给它即可。Agent 会自动读取仓库根目录的 [`AGENTS.md`](./AGENTS.md) 并调用 `./redrsi-serve doctor --json` 完成探测与启动：
 
 ```text
-请把 https://github.com/redai-studio/RedRSI-Serve.git 克隆到 ./redrsi-serve，阅读根目录的 AGENTS.md，并严格按协议执行一键启动：
+请使用当前本地仓库，阅读根目录的 AGENTS.md，并严格按协议执行一键启动：
 1. 先跑 Step 0（0-GPU 单元测试 + `./redrsi-serve demo --once --lang zh`）验证控制面正常；
 2. 跑 Step 1（`./redrsi-serve doctor --json --check-api`）自动探测本机 GPU/NPU、推理引擎和 `.redrsi.env`；
 3. 若本机有卡且环境就绪，从 `--minimal-baseline` 启动 30 分钟限时自主优化；如缺少 `MODEL_PATH` 或 `OPENAI_API_KEY`，只向我询问缺失项；
-4. 结束后读取 `runs/latest/shared_board.json`，返回结构化 JSON 验收结果。
+4. 结束后按 AGENTS.md 读取本次运行目录中的 `shared_board.json`，返回结构化 JSON 验收结果。
 ```
 
 ---
@@ -101,12 +101,9 @@ RedRSI-Serve 核心控制面、调度器、终端 TUI 与网页可视化面板 *
 2. 本机已有模型权重目录（含 `config.json` 与权重文件）；
 3. 有一个 OpenAI 兼容的 `/v1/chat/completions` 大模型接口供优化 Agent 调用（公有云 API 或内网/本地服务均可）。
 
-#### 第 1 步：克隆仓库并跑一遍环境自检（`doctor`）
+#### 第 1 步：在本地仓库根目录运行环境自检（`doctor`）
 
 ```bash
-git clone https://github.com/redai-studio/RedRSI-Serve.git redrsi-serve
-cd redrsi-serve
-
 # 一键检测 Python、GPU/NPU、引擎、API 配置、模型目录、磁盘空间，并直接打印下一步可执行命令：
 ./redrsi-serve doctor --model /path/to/your/local/model --lang zh
 # （给脚本或 AI Agent 用时加 --json 输出结构化 JSON）
@@ -126,9 +123,9 @@ EOF
 ./redrsi-serve doctor --model /path/to/your/local/model --check-api --lang zh
 ```
 
-#### 第 3 步：一行命令启动自主优化
+#### 第 3 步：启动多 Agent 并行冷启动优化
 
-默认 `--engine-src auto`（离线/内网无外网环境也可用）会自动把 Pod 内已安装的 `sglang` / `vllm` / `vllm-ascend` 源码快照成独立 Git 工作树放到 `./runs/<run-id>/engine`（**绝不修改全局 `site-packages`**），并安装 Worker 观测接口。冷启动默认启用。
+默认 `--engine-src auto`（离线/内网无外网环境也可用）会自动把 Pod 内已安装的 `sglang` / `vllm` / `vllm-ascend` 源码快照成独立 Git 工作树放到 `./runs/<run-id>/engine`（**绝不修改全局 `site-packages`**），并安装 Worker 观测接口。
 
 ```bash
 ./redrsi-serve start \
@@ -136,11 +133,13 @@ EOF
   --engine-src auto \
   --engine-kind auto \
   --minimal-baseline \
+  --agent-mode parallel \
   --max-minutes 30 \
   --daemon
 ```
 
 > **核心参数速查（按需微调）：**
+> - `--agent-mode parallel` 默认保留并行探索和动态专家编排。冷启动无需额外参数。
 > - `--engine-kind auto`：自动识别 `sglang` 或 `vllm`（如果容器里同时装了两个，CUDA `vLLM` / 昇腾 `vLLM-Ascend` 建议显式写 `--engine-kind vllm`）。
 > - `--minimal-baseline`：从无调优的原生 `1.00×` 基线起步，方便直观看到端到端无损加速比一路爬升。
 > - `--max-minutes 30`：基线锁定后运行 30 分钟自动优雅收尾（写 `0` 表示一直优化到接近 Roofline 或手动 `./redrsi-serve stop`）。

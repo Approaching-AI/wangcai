@@ -18,7 +18,7 @@
 
 </div>
 
-**Branch `wangcai-coldstart`** · Every evaluated candidate starts fresh workers. On supported NVIDIA SGLang installations, the controller reuses compatible weights through an independent IPC daemon. The upstream results and architecture figures below describe the original system. See the [cold-start guide](docs/cold-start/feasibility.md) for this branch.
+**Branch `wangcai-coldstart`** · Every evaluated candidate starts fresh workers with in-place code and scheduler updates disabled. Supported NVIDIA SGLang deployments reuse compatible weights through an independent IPC daemon and fall back to a full load if IPC is unavailable or fails to start. The upstream results and architecture figures below describe the original system. See the [cold-start guide](docs/cold-start/feasibility.md) for this branch.
 
 ---
 
@@ -84,11 +84,11 @@ RedRSI-Serve's control plane, scheduler, Terminal TUI, and Web Observatory requi
 Have **Claude Code**, **Codex**, **Cursor**, **Antigravity**, or **DeepSeek Harness** open on your GPU/NPU pod (or laptop)? Paste this single prompt — the agent will automatically follow [`AGENTS.md`](./AGENTS.md) and probe your environment via `./redrsi-serve doctor --json`:
 
 ```text
-Clone https://github.com/redai-studio/RedRSI-Serve.git into ./redrsi-serve, read AGENTS.md, and execute the reproduction protocol:
+Use the current local checkout. Read AGENTS.md at the repository root and follow the reproduction protocol:
 1. Run Step 0 (0-GPU unit tests + `./redrsi-serve demo --once`).
 2. Run Step 1 (`./redrsi-serve doctor --json --check-api`) to detect local GPUs/NPUs, serving engine, and `.redrsi.env`.
 3. If GPUs/NPUs are available and ready, run a 30-minute live RSI session from `--minimal-baseline`; if any input (such as MODEL_PATH or OPENAI_API_KEY) is missing, ask me only for the missing fields.
-4. Return the structured JSON verdict from `runs/latest/shared_board.json`.
+4. Return the structured JSON verdict from the run's `shared_board.json` as specified in AGENTS.md.
 ```
 
 ---
@@ -100,12 +100,9 @@ Clone https://github.com/redai-studio/RedRSI-Serve.git into ./redrsi-serve, read
 - A local model checkpoint directory (containing `config.json` and weights).
 - Any OpenAI-compatible `/v1/chat/completions` LLM endpoint for the solver agents (cloud API or private/local server).
 
-#### Step 1: Clone & Run Environment Preflight (`doctor`)
+#### Step 1: Run Environment Preflight (`doctor`) from the local repository root
 
 ```bash
-git clone https://github.com/redai-studio/RedRSI-Serve.git redrsi-serve
-cd redrsi-serve
-
 # Checks Python, GPU/NPU, installed engine, .redrsi.env, model dir, disk space, and prints exact next commands:
 ./redrsi-serve doctor --model /path/to/your/local/model
 # Add --json for machine-readable output, or --lang zh for Chinese checklist.
@@ -125,7 +122,7 @@ EOF
 ./redrsi-serve doctor --model /path/to/your/local/model --check-api
 ```
 
-#### Step 3: Start Autonomous Optimization (One Command)
+#### Step 3: Start parallel RSI with cold restarts
 
 `--engine-src auto` (default, works offline/air-gapped) snapshots the pod's installed `sglang` / `vllm` / `vllm-ascend` package into an isolated git worktree under `./runs/<run-id>/engine` (**global `site-packages` is never modified**) and installs the worker observation adapter. Cold restart is automatic.
 
@@ -135,11 +132,13 @@ EOF
   --engine-src auto \
   --engine-kind auto \
   --minimal-baseline \
+  --agent-mode parallel \
   --max-minutes 30 \
   --daemon
 ```
 
 > **What these flags mean (and common adjustments):**
+> - `--agent-mode parallel` keeps parallel exploration and dynamic expert scheduling enabled by default. Cold restarts are built in.
 > - `--engine-kind auto`: Auto-detects `sglang` or `vllm` (set `--engine-kind vllm` explicitly on CUDA `vLLM` or Huawei Ascend `vLLM-Ascend` pods if both are installed).
 > - `--minimal-baseline`: Starts from the un-tuned `1.00×` out-of-the-box engine so you can watch end-to-end speedup climb cleanly.
 > - `--max-minutes 30`: Bounded 30-minute run after baseline lock (`0` = run until Roofline convergence or manual `./redrsi-serve stop`).
