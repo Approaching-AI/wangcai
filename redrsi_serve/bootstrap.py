@@ -28,7 +28,7 @@ BOOT_LOAD_CRITICAL_KEYS = frozenset({
     "quantization", "quantization_config", "dtype", "torch_dtype",
     "moe_runner_backend", "moe_a2a_backend", "moe_dense_tp_size",
     "served_model_name", "enable_dp_lm_head", "disable_shared_experts_fusion",
-    "model_path", "trust_remote_code",
+    "model_path", "trust_remote_code", "weight_cache_mode",
 })
 
 
@@ -440,7 +440,7 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
                         target_scope='startup_compatibility', hypothesis=proposal.get('hypothesis',''),
                         edits=edits, launch_updates=proposal.get('launch_updates') or {})
                     ok, reason, sources = verify_role_write_acl_and_hygiene(req, engine.engine_dir,
-                        cli_schema=evidence['cli_schema'], startup=True)
+                        cli_schema=evidence['cli_schema'], startup=True, cold_only=getattr(engine, 'cold_only', False) is True)
                     if not ok:
                         raise ValueError(reason)
                     validate_bootstrap_preservation(req, engine.engine_dir, sources)

@@ -9,7 +9,7 @@ Implements closed-loop system + workflow co-evolution strictly within each scena
 2. Online Workflow Self-Evolution & Experience Iteration:
    - Adaptive execution mode selection (`turbo_fused` single-pass Analyze+Implement vs `precision_split` wide-AST mode)
      driven by live GPU queue starvation (`no_ready_streak_sec`) and per-agent failure taxonomy.
-   - Instant cross-agent Dead-Symbol Blacklist (`rebound_call_counts == 0` -> 0ms CPU preflight block).
+   - Cold runs retain measured outcomes and omit legacy symbol blacklists.
    - Post-commit bottleneck shift & synergy lesson distillation persisted to `workflow_evolution_state.json`.
 """
 
@@ -43,11 +43,13 @@ class WorkflowAndFleetEvolver:
         min_agents: int = 3,
         max_agents: int = 8,
         enable_turbo_fusion: bool = True,
+        cold_only: bool = False,
     ) -> None:
         self.run_dir = run_dir
         self.min_agents = max(1, int(min_agents))
         self.max_agents = max(self.min_agents, int(max_agents))
         self.enable_turbo_fusion = bool(enable_turbo_fusion)
+        self.cold_only = cold_only
         self.state_file = run_dir / "workflow_evolution_state.json"
         self._lock = threading.Lock()
 
@@ -59,6 +61,15 @@ class WorkflowAndFleetEvolver:
         self.retired_roles: Dict[str, Dict[str, Any]] = {}  # role -> {ts, commit, reason}
         self.evolution_events: List[Dict[str, Any]] = []
         self._last_autoscale_ts: float = 0.0
+        if self.cold_only and self.state_file.is_file():
+            state = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if state.get("evaluation_mode") == "cold_only":
+                self.generation = int(state["generation"])
+                self.evolved_guardrails = list(state["evolved_guardrails"])
+                self.synergy_clues = list(state["synergy_clues"])
+                self.agent_stats = dict(state["agent_stats"])
+                self.retired_roles = dict(state["retired_roles"])
+                self.evolution_events = list(state["evolution_events"])
 
     # ------------------------------------------------------------------
     # Persistence & Snapshot
@@ -70,8 +81,10 @@ class WorkflowAndFleetEvolver:
                 "generation": self.generation,
                 "bounds": {"min_agents": self.min_agents, "max_agents": self.max_agents},
                 "enable_turbo_fusion": self.enable_turbo_fusion,
-                "dead_symbols_count": len(self.dead_symbols),
-                "dead_symbols": dict(list(self.dead_symbols.items())[-20:]),
+                **({} if self.cold_only else {
+                    "dead_symbols_count": len(self.dead_symbols),
+                    "dead_symbols": dict(list(self.dead_symbols.items())[-20:]),
+                }),
                 "evolved_guardrails": list(self.evolved_guardrails[-12:]),
                 "synergy_clues": list(self.synergy_clues[-10:]),
                 "retired_roles": dict(self.retired_roles),
@@ -85,7 +98,7 @@ class WorkflowAndFleetEvolver:
             tmp.write_text(json.dumps({
                 "generation": self.generation,
                 "bounds": {"min_agents": self.min_agents, "max_agents": self.max_agents},
-                "dead_symbols": self.dead_symbols,
+                **({"evaluation_mode": "cold_only"} if self.cold_only else {"dead_symbols": self.dead_symbols}),
                 "evolved_guardrails": self.evolved_guardrails,
                 "synergy_clues": self.synergy_clues,
                 "agent_stats": self.agent_stats,
@@ -123,7 +136,7 @@ class WorkflowAndFleetEvolver:
         with self._lock:
             st = self.agent_stats.get(agent_id) or {}
             precision_rounds_left = int(st.get("precision_rounds_left") or 0)
-            dead_syms = sorted(self.dead_symbols.keys())[-16:]
+            dead_syms = [] if self.cold_only else sorted(self.dead_symbols.keys())[-16:]
             guardrails = list(self.evolved_guardrails[-8:])
             clues = list(self.synergy_clues[-6:])
             gen = self.generation
@@ -166,7 +179,7 @@ class WorkflowAndFleetEvolver:
 
     def check_dead_symbol_preflight(self, edits: List[Any]) -> Optional[str]:
         """0ms CPU block if EVERY edited `module:symbol` was already proven to have 0 runtime calls."""
-        if not edits:
+        if self.cold_only or not edits:
             return None
         with self._lock:
             if not self.dead_symbols:
@@ -237,6 +250,8 @@ class WorkflowAndFleetEvolver:
         stage_waterfall: Optional[Dict[str, Any]] = None,
     ) -> None:
         tel = eval_telemetry or {}
+        if self.cold_only and (tel.get("execution_failure") or tel.get("rollback_error")):
+            return
         with self._lock:
             st = self.agent_stats.setdefault(agent_id, {"role": role})
             st["consecutive_preflight_blocks"] = 0
@@ -246,7 +261,8 @@ class WorkflowAndFleetEvolver:
             if accepted:
                 st["accepts"] = int(st.get("accepts") or 0) + 1
                 st["consecutive_rejects"] = 0
-                st["dead_hits"] = 0
+                if not self.cold_only:
+                    st["dead_hits"] = 0
                 # Clear role retirement cooldowns because the accepted head shifted runtime behavior!
                 self.retired_roles.clear()
                 self.generation += 1
@@ -273,6 +289,12 @@ class WorkflowAndFleetEvolver:
                 )
                 if not is_transient:
                     st["consecutive_rejects"] = int(st.get("consecutive_rejects") or 0) + 1
+
+                # Fresh workers import the candidate directly. Hot-swap counters
+                # and rules cannot establish whether their code ran.
+                if self.cold_only:
+                    self._persist_unlocked()
+                    return
 
                 # Harvest 0-call dead symbols so NO agent repeats them!
                 call_counts = tel.get("rebound_call_counts") or {}
@@ -415,7 +437,7 @@ class WorkflowAndFleetEvolver:
                 ag = live_agents.get(aid) or {}
                 accepts = int(ag.get("accepts") or 0)
                 cons_rej = int(ag.get("consecutive_rejects") or 0)
-                dead_hits = int(ag.get("dead_path_hits") or 0)
+                dead_hits = 0 if self.cold_only else int(ag.get("dead_path_hits") or 0)
                 st_local = self.agent_stats.get(aid) or {}
                 cons_pf = int(st_local.get("consecutive_preflight_blocks") or 0)
 
@@ -427,7 +449,8 @@ class WorkflowAndFleetEvolver:
                         prune_candidates.append((1, aid, role, f"auto_prune_redundant_clone(rej={cons_rej},pf={cons_pf},rq={ready_q})"))
                         continue
                 if accepts == 0 and (cons_rej >= 3 or dead_hits >= 2 or cons_pf >= 3):
-                    prune_candidates.append((2, aid, role, f"auto_prune_ineffective(rej={cons_rej},dead={dead_hits},pf={cons_pf})"))
+                    dead_info = "" if self.cold_only else f",dead={dead_hits}"
+                    prune_candidates.append((2, aid, role, f"auto_prune_ineffective(rej={cons_rej}{dead_info},pf={cons_pf})"))
 
         ranked_demand = self.compute_bottleneck_role_demand(full)
         with self._lock:
@@ -482,10 +505,8 @@ class WorkflowAndFleetEvolver:
             if score < 18.0 and cur_cnt >= self.min_agents:
                 continue
 
-            evolved_mission = (
-                f"[Auto-Backfilled Gen {self.generation}] {mission_hint}. "
-                "Strictly avoid prior rejected patches and dead symbols in `workflow_evolution`."
-            )
+            avoid = "prior rejected patches" if self.cold_only else "prior rejected patches and dead symbols in `workflow_evolution`"
+            evolved_mission = f"[Auto-Backfilled Gen {self.generation}] {mission_hint}. Strictly avoid {avoid}."
             sp = team_mgr.spawn_agent_online(
                 {"role": role, "agent_id": f"agent_{role}", "mission": evolved_mission},
                 reason=f"auto_backfill_missing_role(score={score})",
@@ -518,7 +539,9 @@ class WorkflowAndFleetEvolver:
                         {
                             "role": top_role,
                             "agent_id": f"agent_{top_role}_boost",
-                            "mission": f"[GPU-Starvation Boost] Propose a fast orthogonal weight-resident optimization: {top_hint}",
+                            "mission": (f"[GPU-Starvation Boost] Explore an independent optimization for {top_hint}"
+                                        if self.cold_only else
+                                        f"[GPU-Starvation Boost] Propose a fast orthogonal weight-resident optimization: {top_hint}"),
                         },
                         reason=f"auto_scale_starvation(no_ready={no_ready_streak:.0f}s,score={top_score})",
                     )

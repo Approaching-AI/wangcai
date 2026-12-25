@@ -171,7 +171,7 @@ const T = {
     repSub: "100% crash-free execution with end-to-end lossless numerical fidelity across NVIDIA GPUs and Huawei Ascend NPUs",
     kpiRuns: "Active / Total Runs",
     kpiDevs: "accelerators",
-    kpiSub1: "Zero-trust sandbox & 3-tier hot-swap",
+    kpiSub1: "Isolated engine workspaces",
     kpiPeak: "Live Peak Lossless Speedup",
     kpiReportPeak: "Report long-horizon ceiling",
     kpiAgents: "Active Specialist Agents",
@@ -198,6 +198,12 @@ const T = {
     lockIdle: "Idle — ReadyQ depth",
     m3Title: "RSI-Adapted Engine & Self-Evolution",
     deadSym: "Dead-Symbol Blacklist",
+    coldStart: "Latest worker startup",
+    startFailed: "Startup failed",
+    cacheMode: {hit: "IPC reuse", rebuilt: "IPC rebuilt", full: "Full load"},
+    golden: "Reached Golden",
+    fullEval: "Completed benchmark",
+    execFailures: "Execution failures",
     accWord: "Accepted",
     rejWord: "Filtered / Reverted",
     medEval: "Median Hot-Eval",
@@ -249,7 +255,7 @@ const T = {
     repSub: "横跨异构 NVIDIA GPU 与昇腾 NPU 集群，100% 零崩溃完赛并严格满足端到端数值无损门禁",
     kpiRuns: "活跃 / 总任务数",
     kpiDevs: "张加速卡",
-    kpiSub1: "引擎内零信任沙箱 + 三层热验证",
+    kpiSub1: "各实验使用独立引擎工作区",
     kpiPeak: "当前实时最高无损加速比",
     kpiReportPeak: "报告长程从零起优上限",
     kpiAgents: "活跃专家智能体 / 总在役",
@@ -276,6 +282,12 @@ const T = {
     lockIdle: "空闲待命 — 就绪队列",
     m3Title: "RSI 定制引擎与自进化状态",
     deadSym: "死符号黑名单",
+    coldStart: "最近一次 Worker 启动",
+    startFailed: "启动失败",
+    cacheMode: {hit: "IPC 复用", rebuilt: "IPC 重建", full: "完整加载"},
+    golden: "进入 Golden",
+    fullEval: "完成全量评测",
+    execFailures: "执行故障",
     accWord: "已采纳",
     rejWord: "拦截 / 回滚",
     medEval: "热评测中位耗时",
@@ -466,6 +478,10 @@ function renderAll(data) {
 
 function renderClusterCard(c) {
   const t = T[lang];
+  const cold = c.evaluation_mode === 'cold_only';
+  const cache = c.latest_weight_cache || {};
+  const loadMode = cache.ready === false ? t.startFailed : t.cacheMode[cache.mode] || '—';
+  const escapeText = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const isDone = c.status === 'stopped_manual' && (c.stop_reason || '').includes('max_minutes');
   const isConv = c.status === 'stopped_converged' || c.status === 'stopped_roofline';
   const stClass = c.status === 'running' ? 'b-run' : ((isDone || isConv) ? 'b-init' : 'b-stop');
@@ -503,7 +519,7 @@ function renderClusterCard(c) {
     <tr>
       <td><b>#${a.seq_id}</b></td>
       <td><span class="badge b-eng">${a.role}</span></td>
-      <td>${a.mode} (${fmtSec(a.gpu_eval_sec)})</td>
+      <td>${cold ? fmtSec(a.gpu_eval_sec) : `${a.mode} (${fmtSec(a.gpu_eval_sec)})`}</td>
       <td><b>${Number(a.after_tok_s).toFixed(1)}</b> <span style="color:#34d399;">(+${Number(a.speedup_pct).toFixed(2)}%)</span></td>
       <td style="color:#cbd5e1;">${a.scope}</td>
     </tr>
@@ -514,7 +530,7 @@ function renderClusterCard(c) {
       <td>#${r.seq_id ?? '—'}</td>
       <td>${r.role}</td>
       <td>${fmtSec(r.gpu_eval_sec)}</td>
-      <td style="color:#fca5a5;">${r.reason}</td>
+      <td style="color:#fca5a5;">${escapeText(r.reason)}</td>
     </tr>
   `).join('') || `<tr><td colspan="4" style="color:#64748b;">${t.noRej}</td></tr>`;
 
@@ -561,11 +577,16 @@ function renderClusterCard(c) {
         </div>
 
         <div class="m-box">
-          <div class="m-title"><span>${t.m3Title}</span><span>${t.deadSym}: ${wf.dead_symbols_count}</span></div>
+          <div class="m-title"><span>${t.m3Title}</span><span>${cold ? `${t.execFailures}: ${c.execution_failure_count ?? '—'}` : `${t.deadSym}: ${wf.dead_symbols_count}`}</span></div>
           <div class="m-big">
             <span>${c.accepted_count} <small style="font-size:12px;color:#34d399;">${t.accWord}</small> / ${c.rejected_count} <small style="font-size:12px;color:#95a7c9;">${t.rejWord}</small></span>
           </div>
-          <div style="font-size:11.5px;color:#95a7c9;margin-top:4px;">${t.medEval}: <b style="color:#fff;">${c.median_hot_eval_s ? c.median_hot_eval_s + 's' : '—'}</b> · ${t.noReady}: ${fmtSec(c.no_ready_sec)}</div>
+          <div style="font-size:11.5px;color:#95a7c9;margin-top:4px;">
+            ${cold ? `${t.coldStart} ${cache.seq_id ? '#' + cache.seq_id : ''}: <b style="color:#fff;">${loadMode} · ${fmtSec(cache.startup_sec)}</b>
+              <br>${t.golden}: ${c.golden_reached_count ?? '—'} · ${t.fullEval}: ${c.full_benchmark_count ?? '—'}`
+              : `${t.medEval}: <b style="color:#fff;">${c.median_hot_eval_s ? c.median_hot_eval_s + 's' : '—'}</b>`}
+            · ${t.noReady}: ${fmtSec(c.no_ready_sec)}
+          </div>
           ${fleetEv ? `<div style="font-size:11px;color:#5eead4;margin-top:5px;">${t.roleEv}: ${fleetEv}</div>` : ''}
         </div>
 
@@ -584,7 +605,7 @@ function renderClusterCard(c) {
         <div class="table-box">
           <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;color:#34d399;">${t.accTblTitle}</div>
           <table>
-            <thead><tr><th>#</th><th>${t.thRole}</th><th>${t.thTier}</th><th>${t.thTps}</th><th>${t.thScope}</th></tr></thead>
+            <thead><tr><th>#</th><th>${t.thRole}</th><th>${cold ? t.thTime : t.thTier}</th><th>${t.thTps}</th><th>${t.thScope}</th></tr></thead>
             <tbody>${accRows}</tbody>
           </table>
         </div>
@@ -594,6 +615,7 @@ function renderClusterCard(c) {
             <thead><tr><th>#</th><th>${t.thRole}</th><th>${t.thTime}</th><th>${t.thReason}</th></tr></thead>
             <tbody>${rejRows}</tbody>
           </table>
+          ${(c.recent_failures || []).map(f => `<div style="font-size:12px;color:#fbbf24;margin-top:6px;">${t.execFailures} #${f.seq_id} · ${escapeText(f.reason)}</div>`).join('')}
           ${(c.log_tail && c.log_tail.length) ? `<div class="log-box">${c.log_tail.map(l => l.replace(/</g,'&lt;')).join('<br>')}</div>` : ''}
         </div>
       </div>

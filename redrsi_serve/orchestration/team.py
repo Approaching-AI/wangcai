@@ -9,13 +9,10 @@ import time
 from typing import Any, Dict, List, Optional
 
 from redrsi_serve.board import (
-    FROZEN_CORE_PATTERNS,
-    HOT_RESIDENT_KEY_NAMES,
     ROLE_WRITE_ACLS,
     SharedOptimizationBoard,
-    allowed_launch_keys_for_role,
 )
-from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner, ThreadSafeTaskNotes
+from redrsi_serve.orchestration.workflow_helpers import ThreadSafeTaskNotes
 from redrsi_serve.orchestration.llm_client import OpenAICompatibleLLMClient
 from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
 from redrsi_serve.skills_kb import RoleSkillsAndKnowledgeBase
@@ -103,7 +100,7 @@ AGENT_TEAM_SPECS: List[Dict[str, Any]] = [
             "Dual-Role Global Meta-Coordinator & Cross-Stack Safety Net:\n"
             "1) DYNAMIC FLEET AUTOSCALING (`fleet_actions`): Inspect `fleet_health_summary`, `stage_waterfall`, and `hotspots` "
             "every turn. Remove (`\"op\": \"remove\"`) specialists that are inapplicable to the topology (e.g. `pd_kv_transport` "
-            "on single-node) or have >=3 consecutive failed attempts (`0%` win rate / repeated dead-path hits), and spawn "
+            "on single-node) or have >=3 consecutive measured GPU rejections, and spawn "
             "(`\"op\": \"spawn\"`) extra targeted specialists on the highest-share Profiler bottleneck roles!\n"
             "2) FULL-STACK CROSS-BOUNDARY OPTIMIZATION: You hold full write access across ALL engine layers (`edits` + "
             "`launch_updates` + `prefill_launch_updates` + `decode_launch_updates` + `cuda_extension`). Deliver cross-layer "
@@ -139,7 +136,7 @@ def build_system_prompt_for_role(
     rules: List[str] = [
         "1. STRICT PROFILER-DRIVEN OPTIMIZATION (NO BLIND GUESSING):\n"
         "   - Base EVERY hypothesis strictly on `stage_waterfall` (Prefill vs Decode bottleneck share), `hotspots` (real `[prefill]` & `[decode]` GPU kernels), and `profiler_verified_python_hotpaths` (exact Python `file_path::symbol` verified live in PyTorch Profiler).\n"
-        "   - After each test, inspect `eval_telemetry` (`rebound_call_counts`, `dead_code_warning`, `probe_ms`, `jit_warmup_ms`). NEVER re-touch a function whose `rebound_call_counts == 0`!\n"
+        "   - Use measured accuracy, probe and benchmark results. An execution failure gives no performance verdict.\n"
         "2. ATOMIC MULTI-LOCATION PATCH BUNDLE:\n"
         "   - Include ANY number of coordinated source edits (`\"edits\": [{\"file_path\", \"symbol_name\", \"search_code\", \"replace_code\"}, ...]`) "
         "across one or multiple files in your role scope so coupled changes test and commit atomically.\n"
@@ -154,8 +151,8 @@ def build_system_prompt_for_role(
             else ""
         )
         rules.append(
-            "3. LIVE CLI SCHEMA & WEIGHT-RESIDENT PRIORITY (`your_allowed_acl`):\n"
-            "   - STRONGLY PREFER weight-resident source/kernel `\"edits\"` and `hot_resident_launch_keys` (<15s zero-restart evaluation!) over `cold_restart_launch_keys`.\n"
+            "3. LIVE CLI SCHEMA (`your_allowed_acl`):\n"
+            "   - Rank source, kernel and permitted launch changes by expected benefit and measured evaluation cost.\n"
             "   - Never guess flag names or enum strings; strictly obey boolean types and `choices` in `valid_launch_flags_schema`."
             + stage_note
         )
@@ -190,14 +187,14 @@ def build_system_prompt_for_role(
             "   - Review `fleet_health_summary` every turn (active fleet bounds: min 3, max 10 specialists):\n"
             "   - Use `runtime_context.gpu_queue.scheduler` to distinguish an empty ready queue from CPU prechecks or a long active validation. If ready work is repeatedly absent and LLM capacity is available, add an orthogonal specialist; when the queue already has several ready candidates, prioritize useful evidence and avoid redundant proposals. A queued request is not a failed agent.\n"
             "   - Pending/retry_pending profiling means hotspots describe an earlier accepted head. Use new measurement results immediately, but do not claim those old hotspots profile the latest change.\n"
-            "     • `{\"op\": \"remove\", \"agent_id\": \"...\", \"reason\": \"...\"}`: Remove specialists that are inapplicable to this topology (e.g. `pd_kv_transport` when `is_disaggregated_1p1d=false`) or have `submissions >= 3` with `accepts == 0` (`win_rate_pct == 0.0`) or `dead_path_hits >= 2`.\n"
+            "     • `{\"op\": \"remove\", \"agent_id\": \"...\", \"reason\": \"...\"}`: Remove specialists that are inapplicable to this topology (e.g. `pd_kv_transport` when `is_disaggregated_1p1d=false`) or have `consecutive_rejects >= 3` from measured GPU trials.\n"
             "     • `{\"op\": \"spawn\", \"role\": \"<role_from_available_specialist_roles>\", \"agent_id\": \"agent_<role>_extra\", \"mission\": \"focused sub-mission on top hotspot\", \"priority_files\": [\"...\"]}`: Spawn extra parallel workers targeting the highest-share unoptimized bottlenecks in `hotspots` / `profiler_verified_python_hotpaths`.\n"
             "   - Simultaneously submit your own cross-layer fallback patch (`edits` / `launch_updates` / `prefill_launch_updates` / `decode_launch_updates`) spanning multiple subsystems when needed!"
         )
 
     rules.append(
         f"{len(rules)+1}. FIRST-PRINCIPLES EXECUTION DISCIPLINE:\n"
-        "   - Weight-Resident Runtime Scope: Model weights and `nn.Module.__init__` / `load_weights` have ALREADY executed in memory; editing `__init__` or `load_weights` has ZERO runtime effect. Target per-step/per-batch runtime methods.\n"
+        "   - Target per-step or per-batch runtime methods. Source-only edits limited to `__init__` or `load_weights` are outside your scope.\n"
         "   - Static Graph Trap: Inside graphed `nn.Module.forward` paths (CUDA Graph / ACLGraph), Python `if` branches run ONLY ONCE at capture (`0` times on replay). Optimize real device kernels/HBM traffic or host code outside static graphs.\n"
         "   - Kanban Coordination: Check `in_flight_claims`, `accepted_optimizations`, and `rejected_blacklist`; never repeat a rejected idea or claim another agent's `target_scope`. Keep `<think>` concise (<500 words)."
     )
@@ -276,6 +273,7 @@ class DeepSeekAgentWorker:
         self.agent_mode = agent_mode
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         notes = task_notes or ThreadSafeTaskNotes(board.run_dir)
+        from redrsi_serve.nested_workflow import ParallelNestedWorkflowRunner
         self.workflow_runner = ParallelNestedWorkflowRunner(
             agent_id=self.agent_id,
             role=self.role,

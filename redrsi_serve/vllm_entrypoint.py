@@ -47,6 +47,8 @@ def attach_control(app: Any) -> Any:
         core = client.engine_core
 
         if action in _COLLECTIVE_RPC_ACTIONS:
+            if os.environ.get("OPEN_RSI_COLD_ONLY") == "1" and action not in ("ping", "operator_probe"):
+                raise HTTPException(status_code=400, detail="Worker mutation disabled in cold mode")
             command["run_dir"] = os.environ["OPEN_RSI_V12_CMD_DIR"]
             command["generation"] = os.environ["OPEN_RSI_ENGINE_GENERATION"]
             result = await asyncio.wait_for(

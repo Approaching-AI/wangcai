@@ -45,6 +45,14 @@ from redrsi_serve.governance.sandbox import (
 # Shared Optimization Kanban Board (Thread-Safe Single Source of Truth)
 # ---------------------------------------------------------------------------
 
+CPU_REJECTION_MODES = frozenset({"precheck_reject", "unit_test_reject", "syntax_reject", "compile_reject", "startup_reject"})
+
+
+def _context_only(reason):
+    # These proposals were never evaluated. A later parent can make them applicable.
+    return reason.startswith(("No effective runtime change", "Rebase check:", "Duplicate patch ("))
+
+
 class SharedOptimizationBoard:
     def __init__(
         self,
@@ -54,6 +62,8 @@ class SharedOptimizationBoard:
         tp_size: int,
         sol_stop_ratio: float = 0.88,
         max_consecutive_no_gain: int = 25,
+        *,
+        cold_only: bool = False,
     ) -> None:
         self.run_dir = run_dir
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -65,6 +75,7 @@ class SharedOptimizationBoard:
         self.tp_size = tp_size
         self.sol_stop_ratio = sol_stop_ratio
         self.max_consecutive_no_gain = max_consecutive_no_gain
+        self.cold_only = cold_only
 
         self.started_at = time.time()
         self.status = "initializing"
@@ -77,6 +88,7 @@ class SharedOptimizationBoard:
         self.current_best_ms = 0.0
         self.current_best_tok_s = 0.0
         self.best_probe_ms = 0.0
+        self.best_wave_ms = 0.0
         self.topology_summary = f"{tp_size}x {gpu_name}"
         self.current_launch: Dict[str, Any] = {}
         self.roofline: Dict[str, Any] = {}
@@ -96,6 +108,11 @@ class SharedOptimizationBoard:
         self.in_flight_claims: Dict[str, ActiveClaim] = {}
         self.accepted_ledger: List[AttemptRecord] = []
         self.rejected_ledger: List[AttemptRecord] = []
+        self._prior_rejections = 0
+        self._cold_counts = dict(golden_reached_count=0, full_benchmark_count=0,
+                                 gpu_rejected_count=0, execution_failure_count=0)
+        self._execution_failures_recent: List[AttemptRecord] = []
+        self.latest_weight_cache: Dict[str, Any] = {}
         self._seen_fingerprints: Dict[str, str] = {}
 
         self.agent_live: Dict[str, Dict[str, Any]] = {}
@@ -139,6 +156,7 @@ class SharedOptimizationBoard:
             self.current_best_ms = float(d.get("current_best_ms") or self.baseline_ms)
             self.current_best_tok_s = float(d.get("current_best_tok_s") or self.baseline_tok_s)
             self.best_probe_ms = float(d.get("best_probe_ms") or 0.0)
+            self.best_wave_ms = float(d.get("best_wave_ms") or 0.0)
             self.topology_summary = str(d.get("topology_summary") or self.topology_summary)
             self.current_launch = dict(d.get("current_launch") or {})
             self.roofline = dict(d.get("roofline") or {})
@@ -149,12 +167,23 @@ class SharedOptimizationBoard:
             self.gpu_lock_live["gpu_busy_total_s"] = float((d.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0)
             self.accepted_ledger = [AttemptRecord(**a) for a in (d.get("accepted_ledger") or [])]
             self.rejected_ledger = [AttemptRecord(**r) for r in (d.get("rejected_recent") or [])]
-            all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger]
-            self._seq = max(all_seqs) if all_seqs else 0
+            if self.cold_only:
+                # Only the recent window is checkpointed, but counts span the entire run.
+                self._prior_rejections = max(0, int(d.get("rejected_count") or 0) - len(self.rejected_ledger))
+                self._cold_counts = {key: int(d.get(key) or 0) for key in self._cold_counts}
+                self.latest_weight_cache = dict(d.get("latest_weight_cache") or {})
+                self.fleet_events = list(d.get("fleet_events") or [])
+                self.workflow_evolution = dict(d.get("workflow_evolution") or {})
+                self._execution_failures_recent = [AttemptRecord(**r) for r in d.get("execution_failures_recent", [])]
+            all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger + self._execution_failures_recent]
+            self._seq = max([int(d.get("last_attempt_seq") or 0), *all_seqs])
+            self._seen_fingerprints.clear()
             for a in self.accepted_ledger:
                 self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
             for r in self.rejected_ledger:
-                if not any(x in r.reject_reason for x in ("Cold-restart rate gate", "Connection refused", "timed out", "System stopped:", "Scheduler error:")):
+                if self.cold_only and _context_only(r.reject_reason):
+                    continue
+                if self.cold_only or not any(x in r.reject_reason for x in ("Cold-restart rate gate", "Connection refused", "timed out", "System stopped:", "Scheduler error:")):
                     self._seen_fingerprints[r.fingerprint] = f"already rejected in #{r.seq_id}: {r.reject_reason[:80]}"
             for ag in (d.get("agents") or []):
                 aid = str(ag.get("agent_id") or "")
@@ -175,7 +204,7 @@ class SharedOptimizationBoard:
             self.cli_schema = dict(cli_schema or {})
             self.accelerator_profile = dict(accelerator_profile or {})
             self.model_introspection = dict(model_introspection or {})
-            self.weight_resident_only = bool(weight_resident_only)
+            self.weight_resident_only = bool(weight_resident_only) and not self.cold_only
             if profiler_report is not None:
                 self.profiler_report = dict(profiler_report)
 
@@ -223,6 +252,7 @@ class SharedOptimizationBoard:
         hotspots: Optional[List[Dict[str, Any]]] = None,
         probe_ms: float = 0.0,
         topology_summary: str = "",
+        wave_ms: float = 0.0,
     ) -> None:
         with self._lock:
             self.base_commit = commit_sha
@@ -233,6 +263,7 @@ class SharedOptimizationBoard:
             self.current_best_tok_s = round(output_tok_s, 2)
             if probe_ms > 0:
                 self.best_probe_ms = round(probe_ms, 2)
+            self.best_wave_ms = float(wave_ms)
             if topology_summary:
                 self.topology_summary = topology_summary
             self.current_launch = dict(launch_cfg)
@@ -377,6 +408,22 @@ class SharedOptimizationBoard:
         with self._lock:
             return self._seen_fingerprints.get(fp)
 
+    def _record_cold_progress(self, rec: AttemptRecord) -> None:
+        """Count completed stages independently of the candidate verdict."""
+        tel = rec.eval_telemetry
+        if "accuracy" in (tel.get("phases_sec") or {}):
+            self._cold_counts["golden_reached_count"] += 1
+        if tel.get("full_ms") is not None:
+            self._cold_counts["full_benchmark_count"] += 1
+        if tel.get("weight_cache"):
+            self.latest_weight_cache = {**tel["weight_cache"], "seq_id": rec.seq_id}
+        if tel.get("execution_failure"):
+            self._cold_counts["execution_failure_count"] += 1
+            self._execution_failures_recent.append(rec)
+            del self._execution_failures_recent[:-6]
+        elif not rec.accepted and rec.apply_mode not in CPU_REJECTION_MODES:
+            self._cold_counts["gpu_rejected_count"] += 1
+
     def record_attempt(
         self,
         req: PatchRequest,
@@ -392,6 +439,7 @@ class SharedOptimizationBoard:
         git_commit: str = "",
         updated_launch: Optional[Dict[str, Any]] = None,
         eval_telemetry: Optional[Dict[str, Any]] = None,
+        fingerprint: Optional[str] = None,
     ) -> AttemptRecord:
         with self._lock:
             self._seq += 1
@@ -403,8 +451,17 @@ class SharedOptimizationBoard:
             elif after_ms and after_ms > 0 and before_ms > 0:
                 speedup_pct = round(((before_ms - after_ms) / before_ms) * 100.0, 2)
 
-            fp = req.normalized_fingerprint()
+            fp = fingerprint or req.normalized_fingerprint()
             tel_dict = dict(eval_telemetry or {})
+            if self.cold_only and (
+                tel_dict.get("execution_failure") or tel_dict.get("rollback_error")
+                or reject_reason.startswith(("System stopped:", "Scheduler error:"))
+            ):
+                accepted = False
+                tel_dict["execution_failure"] = True
+                if tel_dict.get("rollback_error"):
+                    reason = f"Rollback failed: {tel_dict['rollback_error']}"
+                    reject_reason = f"{reason}\n{reject_reason}" if reject_reason else reason
             rec = AttemptRecord(
                 seq_id=self._seq,
                 req_id=req.req_id,
@@ -427,6 +484,16 @@ class SharedOptimizationBoard:
                 git_commit=git_commit,
                 eval_telemetry=tel_dict,
             )
+            # Every attempt has an audit row, including interrupted launches without a verdict.
+            with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
+                journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
+            if self.cold_only:
+                self._record_cold_progress(rec)
+                if tel_dict.get("execution_failure") or (
+                    apply_mode == "precheck_reject" and (tel_dict.get("context_only") or _context_only(reject_reason))
+                ):
+                    self._persist_unlocked()
+                    return rec
             ag_info = self.agent_live.setdefault(
                 req.agent_id,
                 {
@@ -439,10 +506,10 @@ class SharedOptimizationBoard:
                     "gpu_evals": 0,
                     "accepts": 0,
                     "consecutive_rejects": 0,
-                    "dead_path_hits": 0,
+                    **({} if self.cold_only else {"dead_path_hits": 0}),
                 },
             )
-            is_transient = (not accepted) and (
+            is_transient = not self.cold_only and (not accepted) and (
                 any(
                     tok in rec.reject_reason
                     for tok in (
@@ -457,16 +524,19 @@ class SharedOptimizationBoard:
                     and any(tok in rec.reject_reason for tok in ("Connection refused", "timed out"))
                 )
             )
+            gpu_evaluated = apply_mode not in CPU_REJECTION_MODES if self.cold_only else apply_mode != "precheck_reject"
             if not is_transient:
                 ag_info["submissions"] = int(ag_info.get("submissions") or 0) + 1
-                if apply_mode != "precheck_reject":
+                if gpu_evaluated:
                     ag_info["gpu_evals"] = int(ag_info.get("gpu_evals") or 0) + 1
-            if tel_dict.get("dead_code_warning"):
+            if not self.cold_only and tel_dict.get("dead_code_warning"):
                 ag_info["dead_path_hits"] = int(ag_info.get("dead_path_hits") or 0) + 1
 
             if accepted and after_ms is not None and after_tok_s is not None:
                 self.current_best_ms = round(after_ms, 2)
                 self.current_best_tok_s = round(after_tok_s, 2)
+                if self.cold_only and (wave_ms := float(tel_dict.get("wave_ms") or 0.0)) > 0:
+                    self.best_wave_ms = min(self.best_wave_ms, wave_ms) if self.best_wave_ms > 0 else wave_ms
                 if git_commit:
                     self.current_commit = git_commit
                 if updated_launch is not None:
@@ -480,16 +550,12 @@ class SharedOptimizationBoard:
                 self.rejected_ledger.append(rec)
                 if not is_transient:
                     self._seen_fingerprints[fp] = f"already rejected in #{rec.seq_id}: {rec.reject_reason[:80]}"
-                if apply_mode != "precheck_reject" and not is_transient:
+                if gpu_evaluated and not is_transient:
                     self.consecutive_gpu_no_gain += 1
                     ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
             ag_info["win_rate_pct"] = round(
                 (int(ag_info.get("accepts") or 0) / max(1, int(ag_info.get("gpu_evals") or ag_info.get("submissions") or 0))) * 100.0, 1
             )
-
-            # Preserve every outcome, including failures beyond the TUI's last-30 window.
-            with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
-                journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
 
             self._evaluate_stopping_unlocked()
             self._persist_unlocked()
@@ -591,11 +657,8 @@ class SharedOptimizationBoard:
                 self.cli_schema,
                 weight_resident_only=self.weight_resident_only,
                 engine_internal_only=self.engine_internal_only,
+                cold_only=self.cold_only,
             )
-            hot_keys = [k for k in allowed_keys if k in HOT_RESIDENT_KEY_NAMES]
-            if self.runtime_context.get("execution_capabilities", {}).get("hot_update") is False:
-                hot_keys = []
-            cold_keys = [k for k in allowed_keys if k not in hot_keys]
             all_py_hot = list((self.profiler_report or {}).get("live_python_hotpaths") or [])
             if requesting_role == "global_coordinator":
                 role_py_hot = all_py_hot[:24]
@@ -647,7 +710,7 @@ class SharedOptimizationBoard:
                         "target_scope": r.target_scope,
                         "hypothesis": r.hypothesis,
                         "reject_reason": r.reject_reason,
-                        "rebound_call_counts": (r.eval_telemetry or {}).get("rebound_call_counts"),
+                        **({} if self.cold_only else {"rebound_call_counts": (r.eval_telemetry or {}).get("rebound_call_counts")}),
                     }
                     for r in self.rejected_ledger[-35:]
                     if "Cold-restart rate gate" not in r.reject_reason
@@ -657,8 +720,6 @@ class SharedOptimizationBoard:
                     "engine_internal_only": self.engine_internal_only,
                     "allow_cuda_cpp_extension": bool(ROLE_WRITE_ACLS.get(requesting_role, {}).get("allow_cuda_ext", False)),
                     "allowed_launch_keys": allowed_keys,
-                    "hot_resident_launch_keys": hot_keys,
-                    "cold_restart_launch_keys": cold_keys,
                     "supports_1p1d_stage_launch_updates": "1P1D" in self.topology_summary,
                     "valid_launch_flags_schema": {
                         k: self.cli_schema[k] for k in allowed_keys if k in self.cli_schema
@@ -667,6 +728,16 @@ class SharedOptimizationBoard:
                 },
                 "workflow_evolution": dict(self.workflow_evolution),
             }
+            if self.cold_only:
+                snap_out["evaluation_mode"] = "cold_only"
+            else:
+                hot_keys = [k for k in allowed_keys if k in HOT_RESIDENT_KEY_NAMES]
+                if self.runtime_context.get("execution_capabilities", {}).get("hot_update") is False:
+                    hot_keys = []
+                snap_out["your_allowed_acl"].update(
+                    hot_resident_launch_keys=hot_keys,
+                    cold_restart_launch_keys=[k for k in allowed_keys if k not in hot_keys],
+                )
             if requesting_role == "global_coordinator":
                 snap_out["fleet_health_summary"] = [
                     {
@@ -678,7 +749,7 @@ class SharedOptimizationBoard:
                         "accepts": int(ag.get("accepts") or 0),
                         "win_rate_pct": float(ag.get("win_rate_pct") or 0.0),
                         "consecutive_rejects": int(ag.get("consecutive_rejects") or 0),
-                        "dead_path_hits": int(ag.get("dead_path_hits") or 0),
+                        **({} if self.cold_only else {"dead_path_hits": int(ag.get("dead_path_hits") or 0)}),
                         "target": ag.get("target"),
                     }
                     for ag in self.agent_live.values()
@@ -711,7 +782,7 @@ class SharedOptimizationBoard:
                 if self.baseline_tok_s > 0
                 else 0.0
             )
-            return {
+            snapshot = {
                 "version": "12.4.0",
                 "status": self.status,
                 "stop_reason": self.stop_reason,
@@ -750,10 +821,20 @@ class SharedOptimizationBoard:
                 "agents": list(self.agent_live.values()),
                 "in_flight_claims": [dataclasses.asdict(c) for c in self.in_flight_claims.values()],
                 "accepted_count": len(self.accepted_ledger),
-                "rejected_count": len(self.rejected_ledger),
+                "rejected_count": self._prior_rejections + len(self.rejected_ledger),
                 "accepted_ledger": [dataclasses.asdict(a) for a in self.accepted_ledger],
                 "rejected_recent": [dataclasses.asdict(r) for r in self.rejected_ledger[-30:]],
             }
+            if self.cold_only:
+                snapshot.update(
+                    evaluation_mode="cold_only",
+                    last_attempt_seq=self._seq,
+                    best_wave_ms=self.best_wave_ms,
+                    latest_weight_cache=dict(self.latest_weight_cache),
+                    execution_failures_recent=[dataclasses.asdict(r) for r in self._execution_failures_recent],
+                    **self._cold_counts,
+                )
+            return snapshot
 
     def _persist_unlocked(self) -> None:
         if not self.run_dir.is_dir():

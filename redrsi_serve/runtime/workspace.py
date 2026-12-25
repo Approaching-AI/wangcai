@@ -36,6 +36,7 @@ from redrsi_serve.board import (
     introspect_model_and_engine,
 )
 from redrsi_serve.base_optimizations import apply_base_engine_optimizations
+from redrsi_serve.cold_runtime import activate_extensions, extension_key
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -45,6 +46,7 @@ from redrsi_serve.engine_taxonomy import (
     TIER_HOT_GRAPH,
     classify_engine_modification,
     patch_sglang_source_for_hot_reload,
+    patch_sglang_weight_cache,
 )
 from redrsi_serve.measurement import require_complete_measurement
 from redrsi_serve.native_environment import merge_paths, native_environment
@@ -167,7 +169,7 @@ class EngineWorkspaceMixin:
             tar_proc.stdout.close()
         _, err = ssh_proc.communicate(timeout=90.0)
         tar_proc.wait(timeout=10.0)
-        if ssh_proc.returncode != 0:
+        if tar_proc.returncode != 0 or ssh_proc.returncode != 0:
             raise RuntimeError(f"Failed syncing files to peer node {host}: {err.decode('utf-8', errors='ignore')}")
 
     def _sync_rel_paths_to_decode(self, base_dir: pathlib.Path, rel_paths: List[str]) -> None:
@@ -539,6 +541,8 @@ class EngineWorkspaceMixin:
 
     def prepare_workspace(self) -> Dict[str, Any]:
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        if getattr(self, "cold_only", False):
+            activate_extensions(self, {})
         clean_ref: Optional[str] = None
         if not (self.engine_dir / ".git").exists():
             use_installed = self.source_engine_spec in ("", "auto") or not (self.source_engine_dir / ".git").exists()
@@ -560,11 +564,12 @@ class EngineWorkspaceMixin:
 
         self.engine_kind = detect_engine_kind(self.engine_dir, self._explicit_engine_kind)
         if self.engine_kind == "sglang" and not getattr(self, "disable_hot_runtime", False):
-            sr_patch = patch_sglang_source_for_hot_reload(self.engine_dir)
+            patch_source = patch_sglang_weight_cache if getattr(self, "cold_only", False) else patch_sglang_source_for_hot_reload
+            sr_patch = patch_source(self.engine_dir)
             if sr_patch.get("patched_files") and (self.engine_dir / ".git").exists():
                 subprocess.run(["git", "add", "--", *sr_patch["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
                 subprocess.run(
-                    ["git", "commit", "-m", "openrsi: enable native SGLang ReqToTokenPool in-place hot scaling"],
+                    ["git", "commit", "-m", "openrsi: install SGLang weight cache adapter"],
                     cwd=self.engine_dir,
                     check=False,
                     capture_output=True,
@@ -610,7 +615,7 @@ class EngineWorkspaceMixin:
         run_dir_disp = getattr(self, "run_dir", ".")
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 1/5] Preparing isolated engine workspace & CLI schema...", flush=True)
         cli_schema = self.prepare_workspace()
-        print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 2/5] Starting weight-resident serving workers & capturing device graphs (watch {run_dir_disp}/engine-*.log)...", flush=True)
+        print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 2/5] Starting fresh serving workers & capturing device graphs (watch {run_dir_disp}/engine-*.log)...", flush=True)
         self.start_or_restart_server()
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 3/5] Locking frozen golden numerical fidelity reference pack...", flush=True)
         self._lock_verified_golden_reference()
@@ -631,7 +636,7 @@ class EngineWorkspaceMixin:
             p2 = sample('probe_2',self._run_probe_once)
             self.best_probe_ms = round((p1["latency_ms"] + p2["latency_ms"]) / 2.0, 2)
             sample('full_untimed_warmup',self._run_speed_once)
-            if getattr(self, "golden_speed_inputs", None) and not getattr(self, "disable_hot_runtime", False):
+            if getattr(self, "golden_speed_inputs", None) and (getattr(self, "cold_only", False) or not getattr(self, "disable_hot_runtime", False)):
                 w1 = sample('wave_1', self._run_matched_wave_screen)
                 w2 = sample('wave_2', self._run_matched_wave_screen)
                 self.best_wave_ms = round((w1["latency_ms"] + w2["latency_ms"]) / 2.0, 2)
@@ -686,7 +691,9 @@ class EngineWorkspaceMixin:
 
     def resume_workspace_and_start(self, saved_launch: Dict[str, Any], saved_probe_ms: float = 0.0) -> Dict[str, Dict[str, Any]]:
         self.engine_kind = detect_engine_kind(self.engine_dir, self._explicit_engine_kind)
-        if self.engine_kind == "sglang" and not getattr(self, "disable_hot_runtime", False):
+        # Cold runs already contain all baseline patches in their accepted Git tree.
+        cold = getattr(self, "cold_only", False)
+        if not cold and self.engine_kind == "sglang" and not getattr(self, "disable_hot_runtime", False):
             sr_patch = patch_sglang_source_for_hot_reload(self.engine_dir)
             if sr_patch.get("patched_files") and (self.engine_dir / ".git").exists():
                 subprocess.run(["git", "add", "--", *sr_patch["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
@@ -696,7 +703,7 @@ class EngineWorkspaceMixin:
                     check=False,
                     capture_output=True,
                 )
-        if not self.minimal_baseline and not getattr(self, "disable_hot_runtime", False):
+        if not cold and not self.minimal_baseline and not getattr(self, "disable_hot_runtime", False):
             base_opt = apply_base_engine_optimizations(
                 self.engine_dir,
                 engine_kind=self.engine_kind,
@@ -715,7 +722,7 @@ class EngineWorkspaceMixin:
             self._prepare_peer_nodes_workspace()
         cli_schema = self.extract_cli_schema()
         self._cli_schema_cache = dict(cli_schema)
-        self.launch_cfg = self._build_default_launch_cfg(cli_schema)
+        self.launch_cfg = {} if cold else self._build_default_launch_cfg(cli_schema)
         self._start_async_checkpoint_page_cache_prewarm()
         if saved_launch:
             self.launch_cfg.update({k: v for k, v in saved_launch.items() if not str(k).startswith("_")})
@@ -723,12 +730,15 @@ class EngineWorkspaceMixin:
         if acc_snap.is_file():
             loaded_acc = json.loads(acc_snap.read_text(encoding="utf-8"))
             self.launch_cfg.update({k: v for k, v in loaded_acc.items() if not str(k).startswith("_")})
+        st_obj = {}
         stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
         if stage_snap.is_file():
             st_obj = json.loads(stage_snap.read_text(encoding="utf-8"))
             self.prefill_overrides = dict(st_obj.get("prefill") or {})
             self.decode_overrides = dict(st_obj.get("decode") or {})
             self.env_overrides = {str(k): str(v) for k, v in (st_obj.get("env") or {}).items()}
+        if cold:
+            activate_extensions(self, st_obj.get("extensions") or {})
         self.model_introspection = introspect_model_and_engine(
             self.model_path,
             self.engine_dir,
@@ -743,7 +753,8 @@ class EngineWorkspaceMixin:
         else:
             self.best_probe_ms = self._run_probe_once()["latency_ms"]
         self.refresh_accepted_runtime_launch()
-        self.profiler_report = self.collect_fast_profile_detailed()
+        if not getattr(self, "skip_runtime_profiling", False):
+            self.profiler_report = self.collect_fast_profile_detailed()
         return cli_schema
 
     def _launch_module_args(self) -> List[str]:
@@ -799,8 +810,11 @@ class EngineWorkspaceMixin:
         return schema
 
     def precompile_cuda_extension_on_cpu(self, ext: CudaExtensionSpec) -> Tuple[bool, str]:
-        self.csrc_build_dir.mkdir(parents=True, exist_ok=True)
-        ext_dir = self.csrc_build_dir / f"build_{ext.ext_name}"
+        cold = getattr(self, "cold_only", False)
+        # Concurrent CPU preparation cannot replace a library being imported by another trial.
+        build_dir = self.run_dir / "csrc_ext" / "builds" / extension_key(ext) if cold else self.csrc_build_dir
+        build_dir.mkdir(parents=True, exist_ok=True)
+        ext_dir = build_dir / f"build_{ext.ext_name}"
         ext_dir.mkdir(parents=True, exist_ok=True)
 
         plan = cuda_extension_build_plan(self.accelerator_profile)
@@ -819,7 +833,7 @@ class EngineWorkspaceMixin:
             "import torch.utils.cpp_extension as ce\n"
             f"ce.load(name={ext.ext_name!r}, sources={sources!r}, "
             f"extra_cflags=['-O3'], extra_cuda_cflags={cflags!r}, "
-            f"build_directory={str(self.csrc_build_dir)!r}, verbose=False)\n"
+            f"build_directory={str(build_dir)!r}, verbose=False)\n"
         )
         env = self.build_env()
         vis_key = str(self.accelerator_profile.get("visible_env") or "CUDA_VISIBLE_DEVICES")
@@ -833,7 +847,7 @@ class EngineWorkspaceMixin:
 
         res = subprocess.run(
             [self.python_bin, "-c", compile_script],
-            cwd=str(self.csrc_build_dir),
+            cwd=str(build_dir),
             env=env,
             capture_output=True,
             text=True,
@@ -849,7 +863,7 @@ class EngineWorkspaceMixin:
             diag = "\n".join(err_lines[-10:]) if err_lines else combined[-600:]
             return False, f"CPU native extension compilation failed for `{ext.ext_name}`:\n{diag.strip()}"
 
-        if self.decode_host or self.peer_hosts:
+        if not cold and (self.decode_host or self.peer_hosts):
             self._sync_rel_paths_to_all_peers(self.run_dir, ["csrc_ext"])
         return True, "ok"
 

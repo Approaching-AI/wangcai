@@ -9,7 +9,7 @@ Strictly isolates Direct-Goal from RedRSI-Serve's system contributions:
 2. Tool isolation: exposes ONLY bare source inspection tools (`read_file_range | search_codebase | check_python_syntax`);
    excludes `request_micro_probe` and `inspect_runtime_state`. Any CLI flags must be discovered by reading engine code.
 3. Runtime isolation: evaluated via cold black-box engine restarts against the same frozen `reference_pack.json`
-   without Tier-1/2 weight-resident hot-swaps or Tier-3 IPC WeightCache.
+   using fresh workers and the controller's compatible weight cache when available.
 """
 import concurrent.futures
 import dataclasses
@@ -33,6 +33,17 @@ class DirectGoalRunner:
         self.step = 0
         self.root = board.run_dir / 'direct_goal'
         self.root.mkdir(exist_ok=True)
+        # An interrupted proposal can lack a result. Never reuse its number.
+        if getattr(board, "cold_only", False):
+            proposals = sorted(self.root.glob("*-proposal.json"))
+            for path in proposals:
+                number = path.name.split("-", 1)[0]
+                if number.isdigit():
+                    self.step = max(self.step, int(number))
+            for path in proposals[-16:]:
+                result = self.root / path.name.replace("-proposal.json", "-result.json")
+                if result.is_file():
+                    self.history.append({"action": json.loads(path.read_text()), "result": json.loads(result.read_text())})
 
     def run_one_workflow_round(self, stop_ev):
         self.step += 1
@@ -125,6 +136,11 @@ class DirectGoalRunner:
                 'reject_reason': raw_rec.get('reject_reason'),
                 'git_commit': raw_rec.get('git_commit'),
             }
+            if (raw_rec.get('eval_telemetry') or {}).get('execution_failure'):
+                result = {'execution_failure': True, 'outcome': 'unevaluated', 'retry_allowed': True}
+            elif raw_rec.get('apply_mode') == 'startup_reject':
+                result = {'accepted': False, 'apply_mode': 'startup_reject', 'outcome': 'revise_candidate',
+                          'reject_reason': raw_rec.get('reject_reason')}
         elif action == 'finish':
             self.board.request_manual_stop('Direct-goal agent finished: ' + str(proposal.get('summary', ''))[:200])
             result = {'finished': True}

@@ -5,7 +5,7 @@ This file is the machine-readable operating interface for coding agents (**Claud
 > **Hard Guardrails**
 > - Do **not** modify `tests/`, `engines/verify_lossless.py`, or any golden reference files.
 > - Do **not** print or commit raw API keys (`.redrsi.env` is gitignored).
-> - Report **only** verified numbers read directly from `runs/latest/shared_board.json` or the ablation JSON output; never invent metrics.
+> - Report **only** verified numbers read directly from the selected run's `shared_board.json` or the ablation JSON output. Never invent metrics.
 
 ---
 
@@ -56,6 +56,10 @@ Inspect the returned JSON fields:
 
 ### Step 2A — Track A: Run Live Autonomous RSI Optimization
 
+On `wangcai-coldstart`, every evaluated candidate starts fresh workers with in-place code and scheduler updates disabled. Keep parallel agents and dynamic workflow evolution enabled by default. Supported NVIDIA SGLang deployments prefer compatible IPC weights and fall back to a full load if IPC is unavailable or fails to start. See the [cold-start guide](docs/cold-start/feasibility.md).
+
+`cold_only` is built in. Omit the unsupported `--evaluation-mode` option and the compatibility-only `--allow-cold-restart` flag.
+
 Start from the unmodified minimal baseline (`--minimal-baseline`, `1.00x`) using the pod's installed engine snapshot (`--engine-src auto`, leaves global `site-packages` untouched):
 
 ```bash
@@ -64,23 +68,27 @@ Start from the unmodified minimal baseline (`--minimal-baseline`, `1.00x`) using
   --engine-src auto \
   --engine-kind "${ENGINE_KIND:-auto}" \
   --minimal-baseline \
-  --allow-cold-restart \
+  --agent-mode parallel \
   --max-minutes "${MAX_MINUTES:-30}" \
   --daemon
 ```
 
 **Headless Monitoring Loop (No TTY Required):**
-Poll every 30–60 seconds until `status` in `runs/latest/shared_board.json` becomes a terminal state (`"stopped"`, `"converged"`, or `"stopped_error"`), or until the user's requested trial/time budget is reached:
+After a successful start, set `RUN_DIR` to the absolute path printed as `Run directory`. Keep this path for all Track A commands and the final verdict, even if `runs/latest` changes. If the path is missing or the board has `is_demo=true`, report the problem without falling back to `runs/latest`.
+
+Poll `$RUN_DIR/shared_board.json` every 30–60 seconds until `status` starts with `stopped_` or the requested budget is reached. Check `stop_reason` for the outcome.
+
+Verify `evaluation_mode=cold_only` and `apply_mode=structural_reload` on measured trials. When `latest_weight_cache.ready` is true, check `generation` and `mode` (`hit` = reused, `rebuilt` = newly loaded cache, `full` = standalone load). Report `execution_failure_count` separately from rejected trials.
 
 ```bash
-./redrsi-serve tui --once
-python3 -c 'import json; b=json.load(open("runs/latest/shared_board.json")); print(b.get("status"), "base=", b.get("baseline_tok_s"), "best=", b.get("current_best_tok_s"), "accepted=", len(b.get("accepted_ledger", [])), "rejected=", b.get("rejected_count", 0))'
+./redrsi-serve tui --once --run-dir "${RUN_DIR:?}"
+python3 -c 'import json, sys; b=json.load(open(sys.argv[1])); print(b.get("status"), "base=", b.get("baseline_tok_s"), "best=", b.get("current_best_tok_s"), "accepted=", len(b.get("accepted_ledger", [])), "rejected=", b.get("rejected_count", 0))' "${RUN_DIR:?}/shared_board.json"
 ```
 
 **Optional Outer-Loop Distillation & Graceful Shutdown:**
 ```bash
-./redrsi-serve evolve --run-dir runs/latest
-./redrsi-serve stop
+./redrsi-serve evolve --run-dir "${RUN_DIR:?}"
+./redrsi-serve stop --run-dir "${RUN_DIR:?}"
 ```
 
 ---
@@ -106,7 +114,7 @@ python3 engines/run_3way_ablation.py \
 
 ### Step 3 — Return Machine-Readable Verdict
 
-Read the final artifact (`runs/latest/shared_board.json` for Track A / 0-GPU Demo, or `runs/ablation_result.json` for Track B) and return a concise JSON summary:
+Read `$RUN_DIR/shared_board.json` for Track A, `runs/latest/shared_board.json` for the 0-GPU Demo, or `runs/ablation_result.json` for Track B. Return a concise JSON summary with the actual artifact path in `run_dir_or_report`.
 
 ```json
 {
@@ -122,12 +130,12 @@ Read the final artifact (`runs/latest/shared_board.json` for Track A / 0-GPU Dem
   "rejected_trials": 0,
   "gpu_busy_ratio_pct": 0.0,
   "lossless_verified": true,
-  "run_dir_or_report": "runs/latest/shared_board.json"
+  "run_dir_or_report": "<actual artifact path>"
 }
 ```
 
 **Field Mapping Reference:**
-- **Track A (`runs/latest/shared_board.json`)**:
+- **Track A (`$RUN_DIR/shared_board.json`)**:
   - `baseline_tok_s` ← `baseline_tok_s`
   - `best_tok_s` ← `current_best_tok_s`
   - `speedup_x` ← `round(current_best_tok_s / baseline_tok_s, 2)` (or `1 + cumulative_speedup_pct / 100`)
@@ -147,6 +155,6 @@ Read the final artifact (`runs/latest/shared_board.json` for Track A / 0-GPU Dem
 | Symptom | Diagnostic Command | Action |
 | :--- | :--- | :--- |
 | `Another RedRSI-Serve controller owns this pod's accelerators` | `./redrsi-serve doctor --json` | Run `./redrsi-serve stop`, wait 3s, re-run `doctor` |
-| `status == "stopped_error"` during bootstrap | `tail -n 60 runs/latest/daemon.log` and `tail -n 60 runs/latest/engine-*.log` | Check OOM / missing `--engine-kind vllm` on vLLM or Ascend pods |
+| `status == "stopped_error"` during bootstrap | `tail -n 60 "${RUN_DIR:?}/daemon.log"` and `tail -n 60 "${RUN_DIR:?}"/engine-*.log` | Check OOM / missing `--engine-kind vllm` on vLLM or Ascend pods |
 | LLM API timeout or `401 Unauthorized` | `./redrsi-serve doctor --check-api` | Verify `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` in `.redrsi.env` |
 | Air-gapped / offline pod cannot reach GitHub | `./redrsi-serve start --engine-src auto ...` | Keep `--engine-src auto`; it snapshots the installed package locally with zero internet access |
